@@ -1,0 +1,20 @@
+# ─── Machine-specific overlay example ─────────────────────────────────────────
+# Copy this file to compose.override.yaml (auto-loaded) or pass it with -f and
+# adjust the device list to match your tuner setup.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.nvenc.yaml -f compose.example.yaml up -d
+#
+# Example below: PLEX PX-MLT8PE (px4_drv) exposes /dev/pxmlt8video0..7 instead
+# of /dev/dvb, so the base `devices: [/dev/dvb]` is replaced with !override.
+services:
+  mirakc:
+    devices: !override
+      - /dev/pxmlt8video0:/dev/pxmlt8video0
+      - /dev/pxmlt8video1:/dev/pxmlt8video1
+      - /dev/pxmlt8video2:/dev/pxmlt8video2
+      - /dev/pxmlt8video3:/dev/pxmlt8video3
+      - /dev/pxmlt8video4:/dev/pxmlt8video4
+      - /dev/pxmlt8video5:/dev/pxmlt8video5
+      - /dev/pxmlt8video6:/dev/pxmlt8video6
+      - /dev/pxmlt8video7:/dev/pxmlt8video7
