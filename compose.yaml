@@ -1,6 +1,9 @@
 services:
   mirakc:
-    image: mirakc/mirakc:latest
+    image: tkgstrator/mirakc:latest
+    build:
+      context: ./mirakc
+      dockerfile: Dockerfile
     volumes:
       - ./config/mirakc:/etc/mirakc
       - epg-data:/var/lib/mirakc
@@ -26,6 +29,12 @@ services:
 
   app:
     build: .
+    init: true
+    stop_grace_period: 30s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       mirakc:
         condition: service_started
@@ -36,16 +45,21 @@ services:
       MIRAKC_URL: http://mirakc:40772
       PORT: ${PORT:-11575}
       HW_ACCEL_TYPE: ${HW_ACCEL_TYPE:-none}
-      CODEC: ${CODEC:-avc}
       HLS_DIR: ${HLS_DIR:-/app/data/hls}
       HLS_IDLE_KILL_MS: ${HLS_IDLE_KILL_MS:-15000}
       RECORDINGS_DIR: ${RECORDINGS_DIR:-/app/data/recordings}
     tmpfs:
-      - /app/data/hls:size=512M,mode=0755,exec
+      - /app/data/hls:size=512M,mode=0755,uid=10001,gid=10001,noexec,nosuid,nodev
     volumes:
       - recordings:/app/data/recordings
     ports:
       - "${PORT:-11575}:${PORT:-11575}"
+    healthcheck:
+      test: ["CMD-SHELL", "bun -e 'fetch(\"http://127.0.0.1:\" + (process.env.PORT || 11575) + \"/api/ready\").then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))'"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 
     # ── NVIDIA NVENC ──────────────────────────────────────────────────────────
@@ -62,15 +76,11 @@ services:
     #           capabilities: [gpu, video]
 
     # ── Intel QSV / VA-API ────────────────────────────────────────────────────
-    # VA-API render node is passed through by default. Set HW_ACCEL_TYPE=vaapi
-    # (or qsv) in the environment above to actually exercise it in FFmpeg.
-    # The typical render node is /dev/dri/renderD128, but some hosts expose
-    # renderD129 or higher. Set VAAPI_DEVICE=/dev/dri/renderDNNN in the
-    # environment above to override the node path the transcoder opens.
-    # On hosts without /dev/dri, drop the device line or set HW_ACCEL_TYPE=none
-    # to fall back to CPU.
-    devices:
-      - /dev/dri:/dev/dri
+    # Uncomment on hosts with /dev/dri and set HW_ACCEL_TYPE=vaapi (or qsv).
+    # Override VAAPI_DEVICE=/dev/dri/renderDNNN if the render node differs.
+    #
+    # devices:
+    #   - /dev/dri:/dev/dri
 
 volumes:
   epg-data:
