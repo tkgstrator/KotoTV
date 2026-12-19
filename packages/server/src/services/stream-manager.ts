@@ -1,9 +1,9 @@
-// Stream manager: session lifecycle, viewer ref-counting, idle timeout.
-// One FFmpeg process per unique (channelId, codec, quality); viewers share the same session.
+// Stream manager: shared transcode sessions, per-viewer capability leases,
+// idle timeouts, and persistent VOD HLS disk cache under RECORDINGS_DIR/.hls-cache.
 
-import { mkdir, readdir, rm, stat } from 'node:fs/promises'
+import { mkdir, readdir, rm, stat, utimes } from 'node:fs/promises'
 import path from 'node:path'
-import { env } from '../lib/config'
+import { env } from '@server/lib/config'
 import {
   buildRecordingHlsArgs,
   type Codec,
@@ -11,79 +11,181 @@ import {
   QUALITY_PRESETS,
   type Quality,
   resolutionFor
-} from '../lib/ffmpeg'
-import { logger } from '../lib/logger'
-import type { StreamInfo } from '../schemas/Stream.dto'
-import { mirakcClient } from './mirakc-client'
-import { startTranscoder, type TranscoderHandle } from './transcoder'
+} from '@server/lib/ffmpeg'
+import { logger } from '@server/lib/logger'
+import type { StreamInfo, StreamMode } from '@server/schemas/stream.dto'
+import type { LlHlsMuxer } from '@server/services/ll-hls-muxer'
+import { assertValidChannelId, mirakcClient } from '@server/services/mirakc-client'
+import type { MpegtsHub } from '@server/services/mpegts-hub'
+import { startFileTranscoder, startTranscoder, type TranscoderHandle } from '@server/services/transcoder'
 
 // ---------------------------------------------------------------------------
-// Session key
+// Types & indexes
 // ---------------------------------------------------------------------------
 
-type SessionKey = `${string}|${'avc' | 'hevc'}|${'low' | 'mid' | 'high'}` | `recording|${string}`
+type SessionKey = `${string}|${'avc' | 'hevc'}|${'low' | 'mid' | 'high'}|${StreamMode}` | `recording|${string}`
 
-function sessionKey(channelId: string, codec: Codec, quality: Quality): SessionKey {
-  return `${channelId}|${codec}|${quality}` as SessionKey
+function liveSessionKey(channelId: string, codec: Codec, quality: Quality, mode: StreamMode): SessionKey {
+  return `${channelId}|${codec}|${quality}|${mode}` as SessionKey
 }
 
 function recordingSessionKey(recordingId: string): SessionKey {
   return `recording|${recordingId}` as SessionKey
 }
 
-// ---------------------------------------------------------------------------
-// Session type
-// ---------------------------------------------------------------------------
+export type LeaseOwner = {
+  userId: string | null
+  authSessionId: string | null
+}
 
-type Session = {
-  sessionId: string
-  channelId: string
-  codec: Codec
-  quality: Quality
-  resolution: string
-  outputDir: string
-  handle: TranscoderHandle
-  viewerCount: number
-  /** Timer scheduled to kill the session after all viewers leave. */
-  idleTimer: ReturnType<typeof setTimeout> | null
+type Lease = {
+  leaseId: string
+  key: SessionKey
+  userId: string | null
+  authSessionId: string | null
   createdAt: number
-  /** Last time a client fetched playlist.m3u8 or a segment. Updated by
-   * getSessionDir(); consulted by the access watchdog. */
   lastAccessAt: number
 }
 
-/** (channelId|codec|quality) → Session */
+type Session = {
+  kind: 'live' | 'recording'
+  key: SessionKey
+  transcodeId: string
+  channelId: string
+  codec: Codec
+  quality: Quality
+  mode: StreamMode
+  resolution: string
+  outputDir: string
+  handle: TranscoderHandle | null
+  llHls: LlHlsMuxer | null
+  mpegts: MpegtsHub | null
+  /** True once a VOD HLS transcode has written its .complete marker to disk. */
+  isVodComplete: boolean
+  leaseIds: Set<string>
+  idleTimer: ReturnType<typeof setTimeout> | null
+  createdAt: number
+  lastAccessAt: number
+}
+
+/** Shared transcode session index: SessionKey -> Session */
 const byKey = new Map<SessionKey, Session>()
-/** sessionId → SessionKey (reverse index for O(1) release / lookup) */
-const bySession = new Map<string, SessionKey>()
-/**
- * Concurrent acquireLive calls for the same key share this promise so that only
- * one FFmpeg process is spawned; subsequent callers await the resolved Session
- * and bump viewerCount.
- */
+/** External per-viewer capability token index: leaseId -> Lease */
+const leases = new Map<string, Lease>()
+/** Concurrent acquire coalescing per SessionKey */
 const pending = new Map<SessionKey, Promise<Session>>()
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const VOD_COMPLETE_MARKER = '.complete'
 
 const managerLogger = logger.child({ module: 'stream-manager' })
 
+function vodCacheRoot(): string {
+  return path.join(env.RECORDINGS_DIR, '.hls-cache')
+}
+
+function vodCacheDirFor(recordingId: string): string {
+  return path.join(vodCacheRoot(), recordingId)
+}
+
+function activeLiveSessionCount(): number {
+  let count = 0
+  for (const s of byKey.values()) {
+    if (s.kind === 'live') count++
+  }
+  for (const k of pending.keys()) {
+    if (!k.startsWith('recording|')) count++
+  }
+  return count
+}
+
+function issueLease(
+  session: Session,
+  owner?: LeaseOwner
+): { sessionId: string; playlistUrl: string; mode: StreamMode } {
+  if (session.idleTimer !== null) {
+    clearTimeout(session.idleTimer)
+    session.idleTimer = null
+  }
+  const now = Date.now()
+  const leaseId = crypto.randomUUID()
+  const lease: Lease = {
+    leaseId,
+    key: session.key,
+    userId: owner?.userId ?? null,
+    authSessionId: owner?.authSessionId ?? null,
+    createdAt: now,
+    lastAccessAt: now
+  }
+  leases.set(leaseId, lease)
+  session.leaseIds.add(leaseId)
+  session.lastAccessAt = now
+
+  const playlistUrl =
+    session.mode === 'mpegts' ? `/api/streams/${leaseId}/stream.ts` : `/api/streams/${leaseId}/playlist.m3u8`
+
+  return {
+    sessionId: leaseId,
+    playlistUrl,
+    mode: session.mode
+  }
+}
+
+function detachLease(leaseId: string): void {
+  const lease = leases.get(leaseId)
+  if (!lease) return
+  leases.delete(leaseId)
+
+  const session = byKey.get(lease.key)
+  if (!session) return
+
+  session.leaseIds.delete(leaseId)
+  managerLogger.debug(
+    {
+      leaseId,
+      transcodeId: session.transcodeId,
+      channelId: session.channelId,
+      viewerCount: session.leaseIds.size
+    },
+    'viewer lease released'
+  )
+
+  if (session.leaseIds.size > 0) return
+
+  // Completed VOD sessions have no running FFmpeg process; drop in-memory tracking
+  // immediately while preserving the on-disk .hls-cache directory for instant replay.
+  if (session.kind === 'recording' && session.isVodComplete) {
+    teardownSession(session, false)
+    return
+  }
+
+  if (session.idleTimer !== null) return
+
+  session.idleTimer = setTimeout(async () => {
+    session.idleTimer = null
+    if (session.leaseIds.size > 0) return
+    managerLogger.info(
+      { transcodeId: session.transcodeId, channelId: session.channelId, kind: session.kind },
+      'idle timer fired — shutting down session'
+    )
+    await killSession(session)
+  }, env.HLS_IDLE_KILL_MS)
+}
+
 // ---------------------------------------------------------------------------
-// Orphan cleanup — runs once at module init
+// Orphan cleanup (awaited once at server startup before Bun.serve)
 // ---------------------------------------------------------------------------
 
-/**
- * Remove HLS session directories that are not tracked in the in-memory session
- * maps. These are leftovers from a previous server crash and would otherwise
- * accumulate on the tmpfs until it fills up.
- */
 async function cleanOrphanSessions(): Promise<void> {
   let entries: string[]
   try {
     entries = await readdir(env.HLS_DIR)
   } catch {
-    // HLS_DIR may not exist yet on a fresh start; that's fine
     return
   }
 
-  const orphans = entries.filter((name) => !bySession.has(name))
+  const activeDirs = new Set([...byKey.values()].map((s) => path.basename(s.outputDir)))
+  const orphans = entries.filter((name) => UUID_RE.test(name) && !activeDirs.has(name))
   if (orphans.length === 0) return
 
   await Promise.all(
@@ -98,20 +200,83 @@ async function cleanOrphanSessions(): Promise<void> {
     })
   )
 
-  managerLogger.info({ count: orphans.length }, 'orphan cleanup complete')
+  managerLogger.info({ count: orphans.length }, 'orphan HLS cleanup complete')
 }
 
-// Run immediately at module load; errors are non-fatal
-cleanOrphanSessions().catch((err) => {
-  managerLogger.warn({ err }, 'orphan cleanup failed')
-})
-
 // ---------------------------------------------------------------------------
-// HLS directory size monitor — periodic check every 60 s
+// VOD disk cache LRU eviction
 // ---------------------------------------------------------------------------
 
-const HLS_SIZE_WARN_BYTES = 400 * 1024 * 1024 // 400 MB out of 512 MB tmpfs
+async function dirSizeBytes(dir: string): Promise<number> {
+  let files: string[]
+  try {
+    files = await readdir(dir)
+  } catch {
+    return 0
+  }
+  let total = 0
+  await Promise.all(
+    files.map(async (name) => {
+      try {
+        const s = await stat(path.join(dir, name))
+        total += s.size
+      } catch {
+        // ignore concurrent deletion
+      }
+    })
+  )
+  return total
+}
 
+async function evictVodCacheIfNeeded(excludeRecordingId?: string): Promise<void> {
+  const root = vodCacheRoot()
+  let entries: string[]
+  try {
+    entries = await readdir(root)
+  } catch {
+    return
+  }
+
+  const maxBytes = env.VOD_CACHE_MAX_GB * 1024 * 1024 * 1024
+  const items: Array<{ name: string; dir: string; mtimeMs: number; size: number; inUse: boolean }> = []
+
+  await Promise.all(
+    entries.map(async (name) => {
+      const dir = path.join(root, name)
+      try {
+        const st = await stat(dir)
+        if (!st.isDirectory()) return
+        const size = await dirSizeBytes(dir)
+        const key = recordingSessionKey(name)
+        const inUse = name === excludeRecordingId || byKey.has(key) || pending.has(key)
+        items.push({ name, dir, mtimeMs: st.mtimeMs, size, inUse })
+      } catch {
+        // ignore disappeared entries
+      }
+    })
+  )
+
+  let totalBytes = items.reduce((sum, item) => sum + item.size, 0)
+  if (totalBytes <= maxBytes) return
+
+  // Evict least-recently-used idle cache directories first.
+  const evictable = items.filter((item) => !item.inUse).sort((a, b) => a.mtimeMs - b.mtimeMs)
+  for (const item of evictable) {
+    if (totalBytes <= maxBytes) break
+    await rmDir(item.dir)
+    totalBytes -= item.size
+    managerLogger.info(
+      { recordingId: item.name, freedMB: Math.round(item.size / 1024 / 1024) },
+      'evicted LRU VOD HLS cache directory'
+    )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HLS tmpfs size monitor — periodic check every 60 s
+// ---------------------------------------------------------------------------
+
+const HLS_SIZE_WARN_BYTES = 400 * 1024 * 1024
 let sizeMonitorTimer: ReturnType<typeof setInterval> | null = null
 
 async function checkHlsDirSize(): Promise<void> {
@@ -125,23 +290,7 @@ async function checkHlsDirSize(): Promise<void> {
   let totalBytes = 0
   await Promise.all(
     entries.map(async (name) => {
-      const sessionDir = path.join(env.HLS_DIR, name)
-      let sessionFiles: string[]
-      try {
-        sessionFiles = await readdir(sessionDir)
-      } catch {
-        return
-      }
-      await Promise.all(
-        sessionFiles.map(async (file) => {
-          try {
-            const s = await stat(path.join(sessionDir, file))
-            totalBytes += s.size
-          } catch {
-            // file may have been deleted by FFmpeg's delete_segments flag
-          }
-        })
-      )
+      totalBytes += await dirSizeBytes(path.join(env.HLS_DIR, name))
     })
   )
 
@@ -160,7 +309,6 @@ function startSizeMonitor(): void {
   sizeMonitorTimer = setInterval(() => {
     void checkHlsDirSize()
   }, 60_000)
-  // Don't keep the event loop alive just for size monitoring
   sizeMonitorTimer.unref?.()
 }
 
@@ -175,55 +323,37 @@ function stopSizeMonitor(): void {
 // ---------------------------------------------------------------------------
 
 export const streamManager = {
+  cleanOrphanSessions,
+
   /**
-   * Acquire (or join) a live HLS session for the given channel + codec + quality.
-   * Returns the sessionId and a relative playlist URL ready for the client.
+   * Acquire (or join) a live transcode session and issue a unique per-viewer leaseId.
    */
   async acquireLive(
     channelId: string,
     codec: Codec,
-    quality: Quality
-  ): Promise<{ sessionId: string; playlistUrl: string }> {
-    const key = sessionKey(channelId, codec, quality)
-    const existing = byKey.get(key)
+    quality: Quality,
+    owner?: LeaseOwner,
+    mode: StreamMode = 'hls'
+  ): Promise<{ sessionId: string; playlistUrl: string; mode: StreamMode }> {
+    const safeChannelId = assertValidChannelId(channelId)
+    const key = liveSessionKey(safeChannelId, codec, quality, mode)
 
+    const existing = byKey.get(key)
     if (existing) {
-      // Cancel any pending idle shutdown — a viewer is back.
-      if (existing.idleTimer !== null) {
-        clearTimeout(existing.idleTimer)
-        existing.idleTimer = null
-        managerLogger.debug(
-          { sessionId: existing.sessionId, channelId, codec, quality },
-          'idle timer cancelled — viewer rejoined'
-        )
-      }
-      existing.viewerCount++
-      managerLogger.debug(
-        { sessionId: existing.sessionId, channelId, codec, quality, viewerCount: existing.viewerCount },
-        'viewer joined existing session'
-      )
-      return {
-        sessionId: existing.sessionId,
-        playlistUrl: `/api/streams/${existing.sessionId}/playlist.m3u8`
-      }
+      return issueLease(existing, owner)
     }
 
-    // Concurrent acquires for the same key share a single FFmpeg boot.
     const inFlight = pending.get(key)
     if (inFlight) {
       const session = await inFlight
-      session.viewerCount++
-      managerLogger.debug(
-        { sessionId: session.sessionId, channelId, codec, quality, viewerCount: session.viewerCount },
-        'viewer joined in-flight session'
-      )
-      return {
-        sessionId: session.sessionId,
-        playlistUrl: `/api/streams/${session.sessionId}/playlist.m3u8`
-      }
+      return issueLease(session, owner)
     }
 
-    const bootPromise = bootSession(channelId, codec, quality)
+    if (activeLiveSessionCount() >= env.MAX_LIVE_SESSIONS) {
+      throw new Error('max_live_sessions_reached')
+    }
+
+    const bootPromise = bootLiveSession(safeChannelId, codec, quality, mode)
     pending.set(key, bootPromise)
     let session: Session
     try {
@@ -232,46 +362,28 @@ export const streamManager = {
       pending.delete(key)
     }
 
-    return {
-      sessionId: session.sessionId,
-      playlistUrl: `/api/streams/${session.sessionId}/playlist.m3u8`
-    }
+    return issueLease(session, owner)
   },
 
   /**
-   * Acquire (or join) a VOD HLS session for a recorded file.
-   * Session key is `recording|${recordingId}` so multiple viewers of the same
-   * recording share one FFmpeg process.
+   * Acquire (or join) a VOD HLS session backed by persistent disk cache under RECORDINGS_DIR/.hls-cache.
    */
-  async acquireRecording(recordingId: string, filePath: string): Promise<{ sessionId: string; playlistUrl: string }> {
+  async acquireRecording(
+    recordingId: string,
+    filePath: string,
+    owner?: LeaseOwner
+  ): Promise<{ sessionId: string; playlistUrl: string }> {
     const key = recordingSessionKey(recordingId)
-    const existing = byKey.get(key)
 
+    const existing = byKey.get(key)
     if (existing) {
-      if (existing.idleTimer !== null) {
-        clearTimeout(existing.idleTimer)
-        existing.idleTimer = null
-        managerLogger.debug({ sessionId: existing.sessionId, recordingId }, 'idle timer cancelled — viewer rejoined')
-      }
-      existing.viewerCount++
-      managerLogger.debug(
-        { sessionId: existing.sessionId, recordingId, viewerCount: existing.viewerCount },
-        'viewer joined existing recording session'
-      )
-      return {
-        sessionId: existing.sessionId,
-        playlistUrl: `/api/streams/${existing.sessionId}/playlist.m3u8`
-      }
+      return issueLease(existing, owner)
     }
 
     const inFlight = pending.get(key)
     if (inFlight) {
       const session = await inFlight
-      session.viewerCount++
-      return {
-        sessionId: session.sessionId,
-        playlistUrl: `/api/streams/${session.sessionId}/playlist.m3u8`
-      }
+      return issueLease(session, owner)
     }
 
     const bootPromise = bootRecordingSession(recordingId, filePath)
@@ -283,86 +395,78 @@ export const streamManager = {
       pending.delete(key)
     }
 
-    return {
-      sessionId: session.sessionId,
-      playlistUrl: `/api/streams/${session.sessionId}/playlist.m3u8`
+    return issueLease(session, owner)
+  },
+
+  /**
+   * Release a per-viewer lease. Enforces ownership when auth is active.
+   * Returns 'forbidden' if requester does not own the lease; 'ok' otherwise (idempotent).
+   */
+  release(leaseId: string, requester?: { userId: string; role: string }): 'ok' | 'forbidden' {
+    const lease = leases.get(leaseId)
+    if (!lease) return 'ok'
+
+    if (lease.userId !== null && requester && requester.role !== 'admin' && lease.userId !== requester.userId) {
+      return 'forbidden'
+    }
+
+    detachLease(leaseId)
+    return 'ok'
+  },
+
+  /** Immediately revoke all active stream leases owned by a user (on disable/delete/password reset). */
+  revokeUserLeases(userId: string): void {
+    for (const lease of [...leases.values()]) {
+      if (lease.userId === userId) {
+        detachLease(lease.leaseId)
+      }
     }
   },
 
-  /**
-   * Decrement the viewer count. When it reaches zero, schedule an idle kill.
-   * Silently ignores unknown sessionIds.
-   */
-  release(sessionId: string): void {
-    const key = bySession.get(sessionId)
-    if (!key) return
-
-    const session = byKey.get(key)
-    if (!session) return
-
-    session.viewerCount = Math.max(0, session.viewerCount - 1)
-
-    managerLogger.debug(
-      {
-        sessionId,
-        channelId: session.channelId,
-        codec: session.codec,
-        quality: session.quality,
-        viewerCount: session.viewerCount
-      },
-      'viewer released'
-    )
-
-    if (session.viewerCount > 0) return
-
-    // Schedule idle kill
-    session.idleTimer = setTimeout(async () => {
-      managerLogger.info(
-        { sessionId, channelId: session.channelId, codec: session.codec, quality: session.quality },
-        'idle timer fired — shutting down session'
-      )
-      await killSession(session)
-    }, env.HLS_IDLE_KILL_MS)
-
-    managerLogger.debug(
-      { sessionId, channelId: session.channelId, idleMs: env.HLS_IDLE_KILL_MS },
-      'idle timer scheduled'
-    )
+  /** Immediately revoke all active stream leases tied to a specific auth session (on logout/revoke). */
+  revokeAuthSessionLeases(authSessionId: string): void {
+    for (const lease of [...leases.values()]) {
+      if (lease.authSessionId === authSessionId) {
+        detachLease(lease.leaseId)
+      }
+    }
   },
 
-  /**
-   * Return live stream diagnostics for a session, combining transcoder stats
-   * with session metadata. Returns null for unknown sessionIds.
-   *
-   * bufferSec is always 0 server-side; the client overlays the real value from hls.js.
-   */
-  getStreamInfo(sessionId: string): StreamInfo | null {
-    const key = bySession.get(sessionId)
-    if (!key) return null
+  /** Remove cached VOD HLS files when a recording is deleted. */
+  async invalidateRecordingCache(recordingId: string): Promise<void> {
+    const key = recordingSessionKey(recordingId)
+    const active = byKey.get(key)
+    if (active) {
+      if (active.idleTimer !== null) clearTimeout(active.idleTimer)
+      await killSession(active, true)
+    } else {
+      await rmDir(vodCacheDirFor(recordingId))
+    }
+  },
 
-    const session = byKey.get(key)
+  getStreamInfo(leaseId: string): StreamInfo | null {
+    const lease = leases.get(leaseId)
+    if (!lease) return null
+
+    const session = byKey.get(lease.key)
     if (!session) return null
 
-    const stats = session.handle.getStats()
-    // FFmpeg's HLS muxer reports size=N/A, so stderr never yields a numeric
-    // bitrate. Fall back to the configured target from the quality preset
-    // when the measured value is zero.
+    const stats = session.handle?.getStats()
     const targetBitrate = QUALITY_PRESETS[session.quality].bitrate
-    const bitrate = stats.bitrateKbps > 0 ? stats.bitrateKbps : targetBitrate
+    const bitrate = stats && stats.bitrateKbps > 0 ? stats.bitrateKbps : targetBitrate
 
     return {
       codec: session.codec,
       resolution: session.resolution,
       bitrate,
-      fps: stats.fps > 0 ? stats.fps : QUALITY_PRESETS[session.quality].fps,
+      fps: stats && stats.fps > 0 ? stats.fps : QUALITY_PRESETS[session.quality].fps,
       hwAccel: env.HW_ACCEL_TYPE,
-      viewerCount: session.viewerCount,
-      droppedFrames: stats.droppedFrames,
+      viewerCount: session.leaseIds.size,
+      droppedFrames: stats?.droppedFrames ?? 0,
       bufferSec: 0
     }
   },
 
-  /** Kill all active sessions. Called on SIGTERM / SIGINT. */
   async shutdownAll(): Promise<void> {
     const sessions = [...byKey.values()]
     managerLogger.info({ count: sessions.length }, 'shutting down all sessions')
@@ -376,22 +480,44 @@ export const streamManager = {
         await killSession(session)
       })
     )
+    leases.clear()
   },
 
-  /**
-   * Resolve a sessionId to its output directory path.
-   * Returns null if the session does not exist.
-   *
-   * Side effect: bumps the session's lastAccessAt so the access watchdog
-   * knows the client is still pulling bytes.
-   */
-  getSessionDir(sessionId: string): string | null {
-    const key = bySession.get(sessionId)
-    if (!key) return null
-    const session = byKey.get(key)
+  getSessionDir(leaseId: string): string | null {
+    const lease = leases.get(leaseId)
+    if (!lease) return null
+    const session = byKey.get(lease.key)
     if (!session) return null
-    session.lastAccessAt = Date.now()
+    const now = Date.now()
+    lease.lastAccessAt = now
+    session.lastAccessAt = now
     return session.outputDir
+  },
+
+  getSessionHandle(leaseId: string): {
+    mode: StreamMode
+    outputDir: string
+    llHls: LlHlsMuxer | null
+    mpegts: MpegtsHub | null
+    touch: () => void
+  } | null {
+    const lease = leases.get(leaseId)
+    if (!lease) return null
+    const session = byKey.get(lease.key)
+    if (!session) return null
+    const touch = () => {
+      const now = Date.now()
+      lease.lastAccessAt = now
+      session.lastAccessAt = now
+    }
+    touch()
+    return {
+      mode: session.mode,
+      outputDir: session.outputDir,
+      llHls: session.llHls,
+      mpegts: session.mpegts,
+      touch
+    }
   }
 }
 
@@ -399,15 +525,13 @@ export const streamManager = {
 // Access watchdog
 // ---------------------------------------------------------------------------
 
-/** Lazily-started interval that kills sessions with no recent client access.
- * Started on first bootSession, stopped on shutdownAll or when the map empties
- * naturally (the scan itself clears the timer when no sessions remain). */
 let watchdogTimer: ReturnType<typeof setInterval> | null = null
 
 function startWatchdog(): void {
   if (watchdogTimer !== null) return
-  watchdogTimer = setInterval(watchdogScan, env.HLS_WATCHDOG_INTERVAL_MS)
-  // Don't keep the event loop alive just for this timer.
+  watchdogTimer = setInterval(() => {
+    void watchdogScan()
+  }, env.HLS_WATCHDOG_INTERVAL_MS)
   watchdogTimer.unref?.()
   startSizeMonitor()
 }
@@ -427,23 +551,33 @@ async function watchdogScan(): Promise<void> {
   const now = Date.now()
   const threshold = env.HLS_ACCESS_TIMEOUT_MS
 
-  for (const session of [...byKey.values()]) {
-    // Task 3: zombie detection — FFmpeg exited but session still tracked.
-    // Promise.race with an already-resolved false lets us check without blocking.
-    const isExited = await Promise.race([session.handle.exited.then(() => true), Promise.resolve(false)])
+  // Expire stale per-viewer leases individually so one idle client does not
+  // artificially inflate viewerCount for a shared session.
+  for (const lease of [...leases.values()]) {
+    if (now - lease.lastAccessAt > threshold) {
+      managerLogger.debug({ leaseId: lease.leaseId }, 'watchdog: expiring stale viewer lease')
+      detachLease(lease.leaseId)
+    }
+  }
 
-    if (isExited) {
-      managerLogger.warn(
-        { sessionId: session.sessionId, channelId: session.channelId, codec: session.codec, quality: session.quality },
-        'watchdog: FFmpeg process already exited but session still tracked — cleaning up zombie'
-      )
-      if (session.idleTimer !== null) {
-        clearTimeout(session.idleTimer)
-        session.idleTimer = null
+  for (const session of [...byKey.values()]) {
+    // Synchronous exit check replaces broken Promise.race zombie detection.
+    if (session.handle?.hasExited()) {
+      if (session.kind === 'recording' && session.isVodComplete) {
+        // Expected: VOD finished encoding; keep serving until leases drain or timeout.
+      } else {
+        managerLogger.warn(
+          { transcodeId: session.transcodeId, channelId: session.channelId, kind: session.kind },
+          'watchdog: FFmpeg process already exited — cleaning up zombie session'
+        )
+        if (session.idleTimer !== null) {
+          clearTimeout(session.idleTimer)
+          session.idleTimer = null
+        }
+        await rmDir(session.outputDir)
+        teardownSession(session, true)
+        continue
       }
-      await rmDir(session.outputDir)
-      teardownEntry(session.sessionId)
-      continue
     }
 
     const idleMs = now - session.lastAccessAt
@@ -451,49 +585,60 @@ async function watchdogScan(): Promise<void> {
 
     managerLogger.warn(
       {
-        sessionId: session.sessionId,
+        transcodeId: session.transcodeId,
         channelId: session.channelId,
-        codec: session.codec,
-        quality: session.quality,
-        viewerCount: session.viewerCount,
+        kind: session.kind,
+        viewerCount: session.leaseIds.size,
         idleSec: Math.round(idleMs / 1000)
       },
-      'watchdog: no client access — killing orphaned session'
+      'watchdog: no client access — releasing orphaned session'
     )
 
     if (session.idleTimer !== null) {
       clearTimeout(session.idleTimer)
       session.idleTimer = null
     }
-    void killSession(session)
+    if (session.kind === 'recording' && session.isVodComplete) {
+      teardownSession(session, false)
+    } else {
+      await killSession(session)
+    }
   }
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers
+// Session teardown & boot
 // ---------------------------------------------------------------------------
 
-async function killSession(session: Session): Promise<void> {
-  const { sessionId, channelId, codec, quality, outputDir, handle } = session
+async function killSession(session: Session, forceRemoveCache = false): Promise<void> {
+  const { transcodeId, channelId, kind, outputDir, handle } = session
 
-  try {
-    await handle.abort()
-  } catch (err) {
-    managerLogger.warn({ sessionId, channelId, codec, quality, err }, 'error during handle.abort()')
+  if (handle) {
+    try {
+      await handle.abort()
+    } catch (err) {
+      managerLogger.warn({ transcodeId, channelId, kind, err }, 'error during handle.abort()')
+    }
   }
 
-  await rmDir(outputDir)
-  teardownEntry(sessionId)
+  const shouldRemoveDir = kind === 'live' || forceRemoveCache || !session.isVodComplete
+  if (shouldRemoveDir) {
+    await rmDir(outputDir)
+  }
+  teardownSession(session, true)
 
-  managerLogger.info({ sessionId, channelId, codec, quality }, 'session torn down')
+  managerLogger.info({ transcodeId, channelId, kind, removedDir: shouldRemoveDir }, 'session torn down')
 }
 
-/** Remove map entries for a session. Safe to call multiple times. */
-function teardownEntry(sessionId: string): void {
-  const key = bySession.get(sessionId)
-  if (key) {
-    byKey.delete(key)
-    bySession.delete(sessionId)
+function teardownSession(session: Session, dropLeases: boolean): void {
+  if (byKey.get(session.key) === session) {
+    byKey.delete(session.key)
+  }
+  if (dropLeases) {
+    for (const lid of session.leaseIds) {
+      leases.delete(lid)
+    }
+    session.leaseIds.clear()
   }
 }
 
@@ -505,116 +650,173 @@ async function rmDir(dir: string): Promise<void> {
   }
 }
 
-/**
- * Boot a fresh FFmpeg session and register it with the maps. Caller holds the
- * `pending` entry until this resolves; concurrent acquirers share the promise.
- * The returned Session starts with `viewerCount: 1` for the caller that
- * initiated the boot.
- */
-async function bootSession(channelId: string, codec: Codec, quality: Quality): Promise<Session> {
-  const key = sessionKey(channelId, codec, quality)
-  const sessionId = crypto.randomUUID()
-  const outputDir = path.join(env.HLS_DIR, sessionId)
+async function bootLiveSession(
+  channelId: string,
+  codec: Codec,
+  quality: Quality,
+  mode: StreamMode = 'hls'
+): Promise<Session> {
+  const key = liveSessionKey(channelId, codec, quality, mode)
+  const transcodeId = crypto.randomUUID()
+  const outputDir = path.join(env.HLS_DIR, transcodeId)
   const resolution = resolutionFor(quality)
+  const usesDiskDir = mode === 'hls' || mode === 'hls-low'
 
-  managerLogger.info({ sessionId, channelId, codec, quality, outputDir }, 'starting new live session')
+  managerLogger.info({ transcodeId, channelId, codec, quality, mode, outputDir }, 'starting new live session')
 
-  await mkdir(outputDir, { recursive: true })
-
-  let openResult: Awaited<ReturnType<typeof mirakcClient.openLiveStream>>
-  try {
-    openResult = await mirakcClient.openLiveStream(channelId)
-  } catch (err) {
-    await rmDir(outputDir)
-    throw err
+  if (usesDiskDir) {
+    await mkdir(outputDir, { recursive: true })
   }
 
   const hwAccel = env.HW_ACCEL_TYPE
-
   let handle: TranscoderHandle
-  try {
-    handle = startTranscoder({
-      sessionId,
-      outputDir,
-      source: openResult.stream,
-      hwAccel,
-      codec,
-      quality
-    })
-  } catch (err) {
-    await openResult.cancel()
-    await rmDir(outputDir)
-    throw err
+
+  if (env.MIRAKC_MOCK_STREAM) {
+    let openResult: Awaited<ReturnType<typeof mirakcClient.openLiveStream>>
+    try {
+      openResult = await mirakcClient.openLiveStream(channelId)
+    } catch (err) {
+      if (usesDiskDir) await rmDir(outputDir)
+      throw err
+    }
+    try {
+      handle = startTranscoder({
+        sessionId: transcodeId,
+        outputDir,
+        source: openResult.stream,
+        cancelSource: openResult.cancel,
+        hwAccel,
+        codec,
+        quality,
+        mode
+      })
+    } catch (err) {
+      await openResult.cancel()
+      if (usesDiskDir) await rmDir(outputDir)
+      throw err
+    }
+  } else {
+    // Direct HTTP input to mirakc — avoids Bun stdin pipe overhead.
+    const inputUrl = mirakcClient.getLiveStreamUrl(channelId)
+    try {
+      handle = startTranscoder({
+        sessionId: transcodeId,
+        outputDir,
+        inputUrl,
+        hwAccel,
+        codec,
+        quality,
+        mode
+      })
+    } catch (err) {
+      if (usesDiskDir) await rmDir(outputDir)
+      throw err
+    }
   }
 
   try {
     await handle.waitForPlaylist(15_000)
   } catch (err) {
-    managerLogger.error({ sessionId, channelId, codec, quality, err }, 'playlist_timeout — tearing down session')
+    managerLogger.error({ transcodeId, channelId, codec, quality, mode, err }, 'live startup failed — tearing down')
     await handle.abort()
-    await rmDir(outputDir)
+    if (usesDiskDir) await rmDir(outputDir)
     throw err
   }
 
   const now = Date.now()
   const session: Session = {
-    sessionId,
+    kind: 'live',
+    key,
+    transcodeId,
     channelId,
     codec,
     quality,
+    mode,
     resolution,
     outputDir,
     handle,
-    viewerCount: 1,
+    llHls: handle.llHls ?? null,
+    mpegts: handle.mpegts ?? null,
+    isVodComplete: false,
+    leaseIds: new Set(),
     idleTimer: null,
     createdAt: now,
     lastAccessAt: now
   }
 
   byKey.set(key, session)
-  bySession.set(sessionId, key)
   startWatchdog()
 
-  managerLogger.info({ sessionId, channelId, codec, quality }, 'live session ready')
+  managerLogger.info({ transcodeId, channelId, codec, quality, mode }, 'live session ready')
 
-  handle.exited.then((code) => {
-    managerLogger.warn({ sessionId, channelId, codec, quality, code }, 'ffmpeg exited unexpectedly — removing session')
-    teardownEntry(sessionId)
+  handle.exited.then(async (code) => {
+    if (byKey.get(key) !== session) return
+    managerLogger.warn({ transcodeId, channelId, codec, quality, mode, code }, 'live ffmpeg exited — removing session')
+    if (session.idleTimer !== null) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = null
+    }
+    if (usesDiskDir) await rmDir(outputDir)
+    teardownSession(session, true)
   })
 
   return session
 }
 
-/**
- * Boot a VOD HLS session from a recorded file. The file is transcoded to HLS
- * segments in a fresh session directory. Uses default quality (mid / avc) as
- * recording playback doesn't originate from a live quality selector.
- */
 async function bootRecordingSession(recordingId: string, filePath: string): Promise<Session> {
   const key = recordingSessionKey(recordingId)
-  const sessionId = crypto.randomUUID()
-  const outputDir = path.join(env.HLS_DIR, sessionId)
+  const outputDir = vodCacheDirFor(recordingId)
+  const completeMarker = path.join(outputDir, VOD_COMPLETE_MARKER)
+  const playlistPath = path.join(outputDir, 'playlist.m3u8')
 
-  // Default quality/codec for recording playback; could be extended to accept
-  // caller-supplied values in a future iteration.
   const codec: Codec = 'avc'
   const quality: Quality = 'mid'
   const hwAccel: HwAccel = env.HW_ACCEL_TYPE
   const resolution = resolutionFor(quality)
+  const now = Date.now()
 
-  managerLogger.info({ sessionId, recordingId, filePath, outputDir }, 'starting new recording playback session')
+  // Fast path: reuse completed persistent VOD HLS cache at 0ms.
+  if ((await Bun.file(completeMarker).exists()) && (await Bun.file(playlistPath).exists())) {
+    const touchDate = new Date()
+    await utimes(outputDir, touchDate, touchDate).catch(() => {})
 
+    const cachedSession: Session = {
+      kind: 'recording',
+      key,
+      transcodeId: recordingId,
+      channelId: recordingId,
+      codec,
+      quality,
+      mode: 'hls',
+      resolution,
+      outputDir,
+      handle: null,
+      llHls: null,
+      mpegts: null,
+      isVodComplete: true,
+      leaseIds: new Set(),
+      idleTimer: null,
+      createdAt: now,
+      lastAccessAt: now
+    }
+    byKey.set(key, cachedSession)
+    startWatchdog()
+    managerLogger.info({ recordingId, outputDir }, 'serving recording playback from persistent VOD HLS cache')
+    return cachedSession
+  }
+
+  // Evict stale LRU caches if over VOD_CACHE_MAX_GB before generating new HLS segments.
+  await evictVodCacheIfNeeded(recordingId)
+  await rmDir(outputDir)
   await mkdir(outputDir, { recursive: true })
+
+  managerLogger.info({ recordingId, outputDir }, 'starting VOD HLS transcode to persistent disk cache')
 
   const args = buildRecordingHlsArgs({ inputPath: filePath, outputDir, codec, quality, hwAccel })
 
-  // For recording playback, we use a synthetic ReadableStream that immediately
-  // closes — FFmpeg reads from the file path directly (not stdin).
-  // We reuse startTranscoder's process structure but bypass stdin piping by
-  // spawning FFmpeg directly here.
   let handle: TranscoderHandle
   try {
-    handle = startRecordingTranscoder({ sessionId, outputDir, args })
+    handle = startFileTranscoder({ sessionId: recordingId, outputDir, args })
   } catch (err) {
     await rmDir(outputDir)
     throw err
@@ -623,137 +825,61 @@ async function bootRecordingSession(recordingId: string, filePath: string): Prom
   try {
     await handle.waitForPlaylist(60_000)
   } catch (err) {
-    managerLogger.error({ sessionId, recordingId, err }, 'recording playlist_timeout — tearing down session')
+    managerLogger.error({ recordingId, err }, 'recording playlist_timeout — tearing down')
     await handle.abort()
     await rmDir(outputDir)
     throw err
   }
 
-  const now = Date.now()
   const session: Session = {
-    sessionId,
-    channelId: recordingId, // repurpose channelId field to store recordingId for logging
+    kind: 'recording',
+    key,
+    transcodeId: recordingId,
+    channelId: recordingId,
     codec,
     quality,
+    mode: 'hls',
     resolution,
     outputDir,
     handle,
-    viewerCount: 1,
+    llHls: null,
+    mpegts: null,
+    isVodComplete: false,
+    leaseIds: new Set(),
     idleTimer: null,
-    createdAt: now,
-    lastAccessAt: now
+    createdAt: Date.now(),
+    lastAccessAt: Date.now()
   }
 
   byKey.set(key, session)
-  bySession.set(sessionId, key)
   startWatchdog()
 
-  managerLogger.info({ sessionId, recordingId }, 'recording playback session ready')
+  managerLogger.info({ recordingId }, 'recording playback session ready')
 
-  handle.exited.then((code) => {
-    // VOD transcode finishing normally (exit 0) is expected — don't log as error
+  handle.exited.then(async (code) => {
     if (code === 0) {
-      managerLogger.info({ sessionId, recordingId }, 'recording transcode completed')
-    } else {
-      managerLogger.warn({ sessionId, recordingId, code }, 'recording ffmpeg exited — removing session')
+      // Mark cache complete and DO NOT tear down active viewers!
+      await Bun.write(completeMarker, new Date().toISOString()).catch((err) => {
+        managerLogger.warn({ recordingId, err }, 'failed to write VOD .complete marker')
+      })
+      session.isVodComplete = true
+      session.handle = null
+      managerLogger.info({ recordingId }, 'recording VOD transcode completed and cached on disk')
+      if (session.leaseIds.size === 0) {
+        teardownSession(session, false)
+      }
+      return
     }
-    teardownEntry(sessionId)
+
+    if (byKey.get(key) !== session) return
+    managerLogger.warn({ recordingId, code }, 'recording ffmpeg exited non-zero — removing partial cache')
+    if (session.idleTimer !== null) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = null
+    }
+    await rmDir(outputDir)
+    teardownSession(session, true)
   })
 
   return session
-}
-
-// ---------------------------------------------------------------------------
-// Recording-specific transcoder (file input, no stdin pump)
-// ---------------------------------------------------------------------------
-
-type RecordingTranscoderOpts = {
-  sessionId: string
-  outputDir: string
-  args: string[]
-}
-
-/**
- * Spawn FFmpeg for recording VOD HLS. Unlike startTranscoder there is no stdin
- * pump — FFmpeg reads the file directly via the -i <path> arg.
- */
-function startRecordingTranscoder(opts: RecordingTranscoderOpts): TranscoderHandle {
-  const { sessionId, outputDir, args } = opts
-
-  const childLogger = logger.child({ module: 'transcoder-recording', sessionId })
-  childLogger.debug({ args }, 'spawning ffmpeg for recording playback')
-
-  const proc = Bun.spawn(['ffmpeg', ...args], {
-    stdin: 'ignore',
-    stdout: 'ignore',
-    stderr: 'pipe'
-  })
-
-  // Pipe stderr to pino at debug level
-  pipeStderrToLogger(proc.stderr, childLogger)
-
-  let abortCalled = false
-
-  const abort = async (): Promise<void> => {
-    if (abortCalled) return
-    abortCalled = true
-    try {
-      proc.kill()
-    } catch {
-      // Process may already have exited
-    }
-    await proc.exited
-  }
-
-  const playlistPath = `${outputDir}/playlist.m3u8`
-
-  const waitForPlaylist = async (timeoutMs: number): Promise<void> => {
-    const deadline = Date.now() + timeoutMs
-    while (Date.now() < deadline) {
-      if (await Bun.file(playlistPath).exists()) return
-      await sleep(100)
-    }
-    throw new Error('playlist_timeout')
-  }
-
-  return {
-    abort,
-    exited: proc.exited,
-    waitForPlaylist,
-    getStats: () => ({
-      frame: 0,
-      fps: 0,
-      bitrateKbps: 0,
-      droppedFrames: 0,
-      updatedAt: Date.now()
-    })
-  }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-async function pipeStderrToLogger(
-  stderr: ReadableStream<Uint8Array>,
-  childLogger: { debug: (msg: string | object, ...args: unknown[]) => void }
-): Promise<void> {
-  const decoder = new TextDecoder()
-  const reader = stderr.getReader()
-  let buffer = ''
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.trim()) childLogger.debug(line)
-      }
-    }
-    if (buffer.trim()) childLogger.debug(buffer)
-  } catch {
-    // Stream closed abruptly; nothing to do
-  }
 }

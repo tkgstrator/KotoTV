@@ -1,6 +1,6 @@
 import { PrismaPg } from '@prisma/adapter-pg'
-import { PrismaClient } from '../generated/prisma/client.ts'
-import { env } from './config'
+import { PrismaClient } from '@server/generated/prisma/client'
+import { env } from '@server/lib/config'
 
 const globalForPrisma = globalThis as unknown as { prisma: PrismaClient }
 
@@ -20,7 +20,3 @@ export const prisma = globalForPrisma.prisma ?? createClient()
 if (env.NODE_ENV !== 'production') {
   globalForPrisma.prisma = prisma
 }
-
-process.on('SIGTERM', async () => {
-  await prisma.$disconnect()
-})

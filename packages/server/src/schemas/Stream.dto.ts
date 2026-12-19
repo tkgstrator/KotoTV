@@ -1,21 +1,27 @@
 import { z } from 'zod'
 
+export const StreamModeSchema = z.enum(['hls', 'hls-low', 'll-hls', 'mpegts'])
+export type StreamMode = z.infer<typeof StreamModeSchema>
+
 export const StreamSchema = z.object({
   sessionId: z.string().uuid(),
   channelId: z.string(),
   playlistUrl: z.string(),
+  mode: StreamModeSchema.optional(),
   createdAt: z.number().int(),
   viewerCount: z.number().int()
 })
 
 export const StartStreamResponseSchema = z.object({
   sessionId: z.string().uuid(),
-  playlistUrl: z.string()
+  playlistUrl: z.string(),
+  mode: StreamModeSchema.optional()
 })
 
 export const StartStreamRequestSchema = z.object({
   codec: z.enum(['avc', 'hevc']),
-  quality: z.enum(['low', 'mid', 'high'])
+  quality: z.enum(['low', 'mid', 'high']),
+  mode: StreamModeSchema.optional().default('hls')
 })
 
 export const StreamInfoSchema = z.object({

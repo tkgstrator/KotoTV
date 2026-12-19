@@ -88,6 +88,8 @@ Biome ルール = [`biome.json`](biome.json)。コミット規約 = [`.commitlin
 ## 不変ルール（memory 由来）
 
 - **`bun` / `bunx` 固定**。npx/npm/yarn は使わない。
+- **ファイル名はケバブケース（kebab-case）統一**（TanStack Router の `$id` / `__root` 等ルート規約を除く）。Biome `useFilenamingConvention` で強制。
+- **import は `@/`（client）・`@server/`（server）エイリアス統一、`.js`/`.ts` 拡張子禁止**。Biome `noRestrictedImports` で強制。
 - **DB スキーマ変更は Prisma Migrate 経由**。生 DDL / `db push` は commit 対象のブランチで禁止。
 - **純黒 (#000) / 純白 (#fff) を UI に使わない**。Shadcn のトークンで代替。
 - **変更点の説明はリスト形式**。横並び文章はＮＧ。

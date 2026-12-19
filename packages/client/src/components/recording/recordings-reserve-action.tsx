@@ -1,7 +1,7 @@
 import { CalendarPlus } from 'lucide-react'
 import { useEffect } from 'react'
+import { RecordingScheduleForm } from '@/components/recording/recording-schedule-form'
 import { Button } from '@/components/ui/button'
-import { RecordingScheduleForm } from './RecordingScheduleForm'
 
 interface Props {
   open: boolean

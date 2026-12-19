@@ -1,16 +1,23 @@
-import { statfsSync } from 'node:fs'
+import { statfs } from 'node:fs/promises'
+import path from 'node:path'
 import { zValidator } from '@hono/zod-validator'
+import { type AuthVariables, requireAdminIfEnforced } from '@server/lib/auth-middleware'
+import { env } from '@server/lib/config'
+import { getLogTail } from '@server/lib/log-buffer'
+import { logger } from '@server/lib/logger'
+import { prisma } from '@server/lib/prisma'
+import type { HealthLogsResponse, HealthResponse } from '@server/schemas/health.dto'
+import { LogSubsystemParamSchema } from '@server/schemas/health.dto'
 import { Hono } from 'hono'
-import { env } from '../lib/config'
-import { getLogTail } from '../lib/log-buffer'
-import { logger } from '../lib/logger'
-import { prisma } from '../lib/prisma'
-import type { HealthLogsResponse, HealthResponse } from '../schemas/Health.dto'
-import { LogSubsystemParamSchema } from '../schemas/Health.dto'
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+const HEALTH_CACHE_TTL_MS = 5_000
+let cachedHealth: { value: HealthResponse; expiresAt: number } | null = null
+let inflightHealth: Promise<HealthResponse> | null = null
+let cachedFfmpeg: HealthResponse['ffmpeg'] | null = null
 
 async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response> {
   const controller = new AbortController()
@@ -24,8 +31,6 @@ async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Respons
 
 async function checkMirakc(): Promise<HealthResponse['mirakc']> {
   try {
-    // mirakc exposes its build metadata under /api/version; /api/status is
-    // a legacy alias on some builds. Try both so this works across versions.
     const res = await fetchWithTimeout(`${env.MIRAKC_URL}/api/version`, 2000)
     if (res.status === 200) {
       let version: string | null = null
@@ -39,13 +44,14 @@ async function checkMirakc(): Promise<HealthResponse['mirakc']> {
       const detail = version ? `mirakc ${version}` : 'mirakc reachable'
       return { status: 'ok', detail, version }
     }
+    await res.body?.cancel().catch(() => {})
     const detail = `mirakc returned HTTP ${res.status}`
     logger.error({ module: 'mirakc' }, detail)
     return { status: 'err', detail, version: null }
   } catch (err) {
-    const detail = 'mirakc unreachable (fallback to mock)'
+    const detail = env.MIRAKC_MOCK_STREAM ? 'mirakc unreachable (mock mode enabled)' : 'mirakc unreachable'
     logger.warn({ module: 'mirakc', err }, detail)
-    return { status: 'warn', detail, version: null }
+    return { status: env.MIRAKC_MOCK_STREAM ? 'warn' : 'err', detail, version: null }
   }
 }
 
@@ -53,30 +59,31 @@ async function checkPostgres(): Promise<HealthResponse['postgres']> {
   try {
     const rows = await prisma.$queryRaw<Array<{ version: string }>>`SELECT version()`
     const raw = rows[0]?.version ?? ''
-    // `SELECT version()` returns e.g. "PostgreSQL 17.2 (Debian 17.2-1) on
-    // x86_64-pc-linux-gnu". Trim to the leading product + version for UI.
     const match = raw.match(/^PostgreSQL\s+([0-9][^\s,()]*)/i)
     const version = match ? `PostgreSQL ${match[1]}` : raw ? raw.split(' ').slice(0, 2).join(' ') : null
     const detail = version ?? 'postgres reachable'
     return { status: 'ok', detail, version }
   } catch (err) {
-    const detail = err instanceof Error ? err.message : 'postgres unreachable'
     logger.error({ module: 'postgres', err }, 'postgres health check failed')
-    return { status: 'err', detail, version: null }
+    return { status: 'err', detail: 'postgres unreachable', version: null }
   }
 }
 
 async function checkFfmpeg(): Promise<HealthResponse['ffmpeg']> {
+  if (cachedFfmpeg) return cachedFfmpeg
   try {
     const proc = Bun.spawn(['ffmpeg', '-version'], { stdout: 'pipe', stderr: 'pipe' })
-    const raw = await new Response(proc.stdout).text()
-    await proc.exited
-    // First line format: "ffmpeg version 7.x-..."
+    const [raw, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+    if (exitCode !== 0) {
+      logger.error({ module: 'ffmpeg', exitCode }, 'ffmpeg -version exited non-zero')
+      return { status: 'err', detail: `ffmpeg exited with code ${exitCode}` }
+    }
     const firstLine = raw.split('\n')[0] ?? ''
     const match = firstLine.match(/ffmpeg version (\S+)/)
     const version = match?.[1] ?? firstLine.trim()
     const detail = version ? `ffmpeg ${version}` : 'ffmpeg installed (version unknown)'
-    return { status: 'ok', detail }
+    cachedFfmpeg = { status: 'ok', detail }
+    return cachedFfmpeg
   } catch (err) {
     const detail = 'ffmpeg not found in PATH'
     logger.error({ module: 'ffmpeg', err }, detail)
@@ -91,13 +98,18 @@ interface MirakcTuner {
   isFree?: unknown
 }
 
+function redactTunerCommand(rawCommand: unknown): string | null {
+  if (typeof rawCommand !== 'string') return null
+  const firstToken = rawCommand.trim().split(/\s+/)[0]
+  if (!firstToken) return null
+  const base = path.basename(firstToken)
+  return base || null
+}
+
 function normalizeTuner(raw: MirakcTuner): HealthResponse['tuners']['devices'][number] {
   const name = typeof raw.name === 'string' ? raw.name : 'unknown'
   const types = Array.isArray(raw.types) ? raw.types.filter((t): t is string => typeof t === 'string') : []
-  // mirakc's `command` template includes the recording binary (recdvb,
-  // recpt1, dvbv5-zap, ...) — surfacing it gives a useful hint about the
-  // underlying hardware without having to parse lsusb.
-  const command = typeof raw.command === 'string' ? raw.command : null
+  const command = redactTunerCommand(raw.command)
   const isFree = raw.isFree !== false
   return { name, types, command, isFree }
 }
@@ -106,6 +118,7 @@ async function checkTuners(): Promise<HealthResponse['tuners']> {
   try {
     const res = await fetchWithTimeout(`${env.MIRAKC_URL}/api/tuners`, 2000)
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
       const detail = `tuners endpoint returned HTTP ${res.status}`
       logger.warn({ module: 'tuners' }, detail)
       return { status: 'warn', detail, devices: [] }
@@ -131,25 +144,32 @@ async function checkTuners(): Promise<HealthResponse['tuners']> {
 async function checkDisk(): Promise<HealthResponse['disk']> {
   const GB = 1024 * 1024 * 1024
 
-  // statvfs on the data directory (HLS_DIR or fallback to cwd)
+  // Measure the recordings volume (not the 512MB HLS tmpfs) using bavail for unprivileged space.
   let free = 0
   let total = 0
   try {
-    const stat = statfsSync(env.HLS_DIR)
-    free = stat.bfree * stat.bsize
+    const stat = await statfs(env.RECORDINGS_DIR)
+    free = stat.bavail * stat.bsize
     total = stat.blocks * stat.bsize
   } catch (err) {
-    logger.warn({ module: 'health', err }, 'statfsSync failed, falling back to process cwd')
+    logger.warn({ module: 'health', err }, 'statfs failed on RECORDINGS_DIR, falling back to process cwd')
     try {
-      const stat = statfsSync(process.cwd())
-      free = stat.bfree * stat.bsize
+      const stat = await statfs(process.cwd())
+      free = stat.bavail * stat.bsize
       total = stat.blocks * stat.bsize
     } catch {
       // leave as 0
     }
   }
 
-  // SUM of recording size from DB
+  let hlsTmpfs = 0
+  try {
+    const hlsStat = await statfs(env.HLS_DIR)
+    hlsTmpfs = Math.max(0, (hlsStat.blocks - hlsStat.bavail) * hlsStat.bsize)
+  } catch {
+    // non-critical
+  }
+
   let recordingsBytes = 0
   try {
     const agg = await prisma.recording.aggregate({ _sum: { sizeBytes: true } })
@@ -157,9 +177,6 @@ async function checkDisk(): Promise<HealthResponse['disk']> {
   } catch {
     // non-critical
   }
-
-  // HLS tmpfs — we skip directory walk per spec (hlsTmpfs = 0 placeholder)
-  const hlsTmpfs = 0
 
   const freeGB = free / GB
   let status: 'ok' | 'warn' | 'err'
@@ -185,20 +202,16 @@ async function checkDisk(): Promise<HealthResponse['disk']> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Routes
-// ---------------------------------------------------------------------------
+async function collectHealth(): Promise<HealthResponse> {
+  const now = Date.now()
+  if (cachedHealth && cachedHealth.expiresAt > now) {
+    return cachedHealth.value
+  }
+  if (inflightHealth) {
+    return inflightHealth
+  }
 
-const statusRoute = new Hono().get('/', (c) => {
-  return c.json({ status: 'ok', timestamp: new Date().toISOString() })
-})
-
-const versionRoute = new Hono().get('/', (c) => {
-  return c.json({ version: env.BUILD_VERSION ?? 'dev' })
-})
-
-const healthRoute = new Hono()
-  .get('/', async (c) => {
+  inflightHealth = (async () => {
     const [mirakc, postgres, ffmpeg, tuners, disk] = await Promise.all([
       checkMirakc(),
       checkPostgres(),
@@ -211,12 +224,49 @@ const healthRoute = new Hono()
         ? { name: 'Bun', version: Bun.version }
         : { name: 'Node', version: process.versions.node }
 
-    return c.json({ mirakc, postgres, ffmpeg, tuners, disk, runtime } satisfies HealthResponse)
+    const value: HealthResponse = { mirakc, postgres, ffmpeg, tuners, disk, runtime }
+    cachedHealth = { value, expiresAt: Date.now() + HEALTH_CACHE_TTL_MS }
+    return value
+  })().finally(() => {
+    inflightHealth = null
+  })
+
+  return inflightHealth
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+const statusRoute = new Hono().get('/', (c) => {
+  return c.json({ status: 'ok', timestamp: new Date().toISOString() })
+})
+
+const readyRoute = new Hono().get('/', async (c) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`
+    return c.json({ status: 'ready', timestamp: new Date().toISOString() })
+  } catch (err) {
+    logger.warn({ module: 'postgres', err }, 'readiness check failed')
+    return c.json({ status: 'not_ready', timestamp: new Date().toISOString() }, 503)
+  }
+})
+
+const versionRoute = new Hono().get('/', (c) => {
+  return c.json({ version: env.BUILD_VERSION ?? 'dev' })
+})
+
+const healthRoute = new Hono<{ Variables: AuthVariables }>()
+  .get('/', async (c) => {
+    requireAdminIfEnforced(c)
+    const snapshot = await collectHealth()
+    return c.json(snapshot satisfies HealthResponse)
   })
   .get('/logs', zValidator('query', LogSubsystemParamSchema), (c) => {
+    requireAdminIfEnforced(c)
     const { subsystem } = c.req.valid('query')
     const lines = getLogTail(subsystem)
     return c.json({ lines } satisfies HealthLogsResponse)
   })
 
-export { healthRoute, statusRoute, versionRoute }
+export { healthRoute, readyRoute, statusRoute, versionRoute }

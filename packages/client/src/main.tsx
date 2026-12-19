@@ -4,8 +4,8 @@ import { ThemeProvider } from 'next-themes'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Toaster, toast } from 'sonner'
-import { routeTree } from './routeTree.gen'
-import './index.css'
+import { routeTree } from '@/routeTree.gen'
+import '@/index.css'
 
 const queryClient = new QueryClient({
   queryCache: new QueryCache({

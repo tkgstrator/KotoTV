@@ -2,9 +2,9 @@
 // Single-flight: only one benchmark may run at a time (server-wide).
 // Persistence: every run writes a BenchmarkLog row and prunes to the last 100.
 
-import { type BenchmarkArgsOptions, buildBenchmarkArgs } from '../lib/ffmpeg'
-import { logger } from '../lib/logger'
-import { prisma } from '../lib/prisma'
+import { type BenchmarkArgsOptions, buildBenchmarkArgs } from '@server/lib/ffmpeg'
+import { logger } from '@server/lib/logger'
+import { prisma } from '@server/lib/prisma'
 
 export type BenchmarkResult = {
   ok: boolean
@@ -127,20 +127,24 @@ async function runOnce(opts: BenchmarkProfileOpts, timeoutMs: number): Promise<B
   } catch (err) {
     if ((err as Error).message === 'timeout') {
       timedOut = true
-      // Two-stage kill: SIGTERM first, then SIGKILL after 1 s.
+      // Two-stage kill: SIGTERM first, escalate to SIGKILL only if still alive after 1 s.
       try {
         proc.kill('SIGTERM')
       } catch {
         // already exited
       }
-      await new Promise((resolve) => setTimeout(resolve, 1000))
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        // already dead
+      const exitedAfterTerm = await Promise.race([
+        proc.exited.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1_000))
+      ])
+      if (!exitedAfterTerm) {
+        try {
+          proc.kill('SIGKILL')
+        } catch {
+          // already dead
+        }
+        await proc.exited.catch(() => {})
       }
-      // Wait for the process to actually exit before returning.
-      await proc.exited.catch(() => {})
     }
   } finally {
     clearTimeout(timeoutHandle)
@@ -228,10 +232,15 @@ async function pipeAndParseBenchmarkStderr(
   const reader = stderr.getReader()
   let buf = ''
 
+  const MAX_STDERR_LINES = 20
+
   function parseLine(line: string): void {
     if (!line.trim()) return
     childLogger.debug(line)
     linesBuffer.push(line)
+    if (linesBuffer.length > MAX_STDERR_LINES) {
+      linesBuffer.shift()
+    }
     STATS_RE.lastIndex = 0
     let last: RegExpExecArray | null = null
     for (;;) {

@@ -11,6 +11,7 @@
 - [利用者向け](#利用者向け)
   - [機能](#機能)
     - [視聴](#視聴)
+    - [ライブ配信方式と遅延目安](#ライブ配信方式と遅延目安)
     - [番組表（EPG）](#番組表epg)
     - [録画](#録画)
     - [アプリ設定](#アプリ設定)
@@ -95,10 +96,23 @@ Netflix や AbemaTV のように、**アプリを開いた瞬間に映像が流�
 #### 視聴
 
 - [x] チャンネル一覧（地上波 / BS / CS）
-- [x] ライブ視聴（HLS プレイヤー）
+- [x] ライブ視聴（HLS / 低遅延 HLS / LL-HLS / MPEG-TS 直接配信の 4 方式切替）
 - [x] HW アクセラレーション（NVENC / QSV / VAAPI）での同時視聴最適化
 - [ ] avc / hevc / vp9 の 3 コーデック自動選択（iOS Safari / モダンブラウザ / 互換）
-- [ ] 低遅延モード（LL-HLS）
+- [x] 低遅延モード（1 秒 HLS / インメモリ fMP4 LL-HLS / KonomiTV 相当 MPEG-TS 直接配信）
+
+#### ライブ配信方式と遅延目安
+
+設定画面およびライブプレイヤー画面から、回線環境や用途に応じて **4 つの配信方式** を切り替えられます。遅延目安はチューナー受信〜HW エンコード〜クライアント描画までの合計目安です（既定: `hls-low`）。
+
+| 方式 (`mode`) | サーバー側パイプライン | クライアント実装 (Web / Apple) | 遅延目安 | 再生開始目安 | 特徴・トレードオフ |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`hls`**（標準） | 2 秒 MPEG-TS セグメント HLS（ディスク出力） | Web: `hls.js`<br>Apple: `AVPlayer`（4.0s バッファ） | **約 6〜10 秒** | 約 4〜5 秒 | 最も安定。不安定なモバイル回線向け |
+| **`hls-low`**（低遅延） | 1 秒 MPEG-TS セグメント + `-bf 0` + 即時フラッシュ | Web: `hls.js` 低遅延設定<br>Apple: `AVPlayer`（1.5s バッファ + 1.06x 追従） | **約 3〜5 秒** | 約 2.5〜3 秒 | 互換性・安定性・低遅延のバランス型（既定） |
+| **`ll-hls`**（超低遅延） | FFmpeg fMP4 (`pipe:1`) → インメモリ `LlHlsMuxer`<br>0.33 秒 `#EXT-X-PART` + `#EXT-X-PRELOAD-HINT` + `_HLS_msn`/`_HLS_part` ブロッキングリロード | Web: `hls.js` (`lowLatencyMode`)<br>Apple: `AVPlayer` 標準 LL-HLS（`PART-HOLD-BACK` 追従） | **約 1.5〜3 秒** | 約 2.5〜3 秒 | ディスク I/O なし。Apple 標準の AirPlay / PiP にも対応しつつ低遅延 |
+| **`mpegts`**（最小バッファ） | FFmpeg MPEG-TS (`pipe:1`, 1 秒 GOP, `-bf 0`) → インメモリ `MpegtsHub` HTTP 直接配信 | Web: `mpegts.js` (`liveBufferLatencyChasing`)<br>Apple: 自前 `MPEGTSDemuxer` + `AVSampleBufferDisplayLayer`（0.35s 開始 + 1.06x 追従） | **約 0.8〜1.8 秒** | 約 1.5〜2 秒 | KonomiTV 相当の最小遅延。Apple 側は AirPlay 動画転送のみ非対応 |
+
+> ※ 遅延はネットワーク環境・エンコーダ（NVENC/QSV/VAAPI vs CPU）・端末負荷により前後します。各クライアントのバッファ追従ループにより、一時的な通信揺らぎで遅延が膨らんでも自動でライブ端へ戻ります。
 
 #### 番組表（EPG）
 
@@ -112,6 +126,7 @@ Netflix や AbemaTV のように、**アプリを開いた瞬間に映像が流�
 - [x] 録画ルール CRUD UI
 - [x] 録画一覧画面
 - [x] スケジューラによる自動録画実行
+- [x] 放送中番組の即時録画開始＆途中停止（停止時点までを `.ts` として保存）
 - [x] 録画視聴（シーク・倍速）
 - [ ] チャプタースキップ
 
@@ -148,7 +163,7 @@ docker compose up -d
 | DB | Postgres 17 + Prisma Migrate |
 | Client build | Vite + `@tanstack/router-plugin` + `@tailwindcss/vite` |
 | UI | React 19 + Tailwind v4 + Shadcn/ui |
-| Player | hls.js |
+| Player | hls.js / mpegts.js |
 | Lint/Format | Biome |
 
 詳細は [`CLAUDE.md`](CLAUDE.md) と [`docs/plans/roadmap.md`](docs/plans/roadmap.md)。

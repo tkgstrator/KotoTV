@@ -1,7 +1,7 @@
+import { env } from '@server/lib/config'
+import { type LogLevel, type LogSubsystem, pushLogLine } from '@server/lib/log-buffer'
 import pino, { type DestinationStream, type StreamEntry } from 'pino'
 import pretty from 'pino-pretty'
-import { env } from './config'
-import { type LogLevel, type LogSubsystem, pushLogLine } from './log-buffer'
 
 // ---------------------------------------------------------------------------
 // Subsystem routing: each log record carries a `module` tag (added via
@@ -16,6 +16,7 @@ const MODULE_SUBSYSTEM: Record<string, LogSubsystem> = {
   transcoder: 'ffmpeg',
   'stream-manager': 'ffmpeg',
   'streams-route': 'ffmpeg',
+  'recording-thumbnail': 'ffmpeg',
   ffmpeg: 'ffmpeg',
   'rule-matcher': 'postgres',
   'recording-rules': 'postgres',

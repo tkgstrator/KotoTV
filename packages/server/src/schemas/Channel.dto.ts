@@ -7,6 +7,8 @@ export const MirakcServiceSchema = z
     networkId: z.number().int(),
     type: z.number().int(),
     name: z.string(),
+    hasLogoData: z.boolean().optional(),
+    remoteControlKeyId: z.number().int().optional(),
     channel: z
       .object({
         type: z.enum(['GR', 'BS', 'CS', 'SKY']),

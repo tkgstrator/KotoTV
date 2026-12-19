@@ -1,6 +1,6 @@
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test'
-import { app } from '../app'
-import { prisma } from '../lib/prisma'
+import { app } from '@server/app'
+import { prisma } from '@server/lib/prisma'
 
 const RULE_NAME_PREFIX = '__test_rr_route__'
 

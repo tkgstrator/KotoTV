@@ -1,5 +1,5 @@
 import type * as React from 'react'
-import { PageHeader } from '@/components/shell/PageHeader'
+import { PageHeader } from '@/components/shell/page-header'
 
 export interface RecordingHeaderStat {
   label: string

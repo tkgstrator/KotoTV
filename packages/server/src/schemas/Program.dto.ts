@@ -16,7 +16,10 @@ export const ProgramListResponseSchema = z.object({
 })
 
 export const ProgramListQuerySchema = z.object({
-  channelId: z.string().min(1).optional(),
+  channelId: z
+    .string()
+    .regex(/^\d{1,15}$/, 'channelId must be numeric')
+    .optional(),
   startAt: z.string().datetime({ offset: true }),
   endAt: z.string().datetime({ offset: true })
 })

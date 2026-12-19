@@ -1,9 +1,9 @@
 import { zValidator } from '@hono/zod-validator'
-import { Hono } from 'hono'
-import { HTTPException } from 'hono/http-exception'
-import { z } from 'zod'
-import { logger } from '../lib/logger'
-import { prisma } from '../lib/prisma'
+import { expandGenreFilter } from '@server/lib/arib-genre'
+import { type AuthVariables, requireAdminIfEnforced } from '@server/lib/auth-middleware'
+import { logger } from '@server/lib/logger'
+import { prisma } from '@server/lib/prisma'
+import { emitRecordingEvent } from '@server/routes/recordings'
 import {
   CreateRecordingRuleSchema,
   PreviewRecordingRuleRequestSchema,
@@ -11,18 +11,43 @@ import {
   type RecordingRule,
   RecordingRuleSchema,
   UpdateRecordingRuleSchema
-} from '../schemas/RecordingRule.dto'
-import { matches, runRuleMatcher } from '../services/rule-matcher'
+} from '@server/schemas/recording-rule.dto'
+import { cancelScheduleTimer } from '@server/services/recording-manager'
+import {
+  buildProgramPrefilterWhere,
+  compileSafeRuleRegex,
+  matches,
+  runRuleMatcher
+} from '@server/services/rule-matcher'
+import { Hono } from 'hono'
+import { HTTPException } from 'hono/http-exception'
+import { z } from 'zod'
 
 const IdParamSchema = z.object({ id: z.string().uuid() })
 
 function validateRegexKeyword(keyword: string | null | undefined, mode: string | undefined): void {
   if (mode === 'regex' && keyword) {
-    try {
-      new RegExp(keyword)
-    } catch {
-      throw new HTTPException(400, { message: 'invalid regex pattern' })
+    if (!compileSafeRuleRegex(keyword)) {
+      throw new HTTPException(400, { message: 'invalid or unsafe regex pattern' })
     }
+  }
+}
+
+async function cancelPendingSchedulesForRule(ruleId: string): Promise<void> {
+  const pending = await prisma.recordingSchedule.findMany({
+    where: { ruleId, status: 'pending' },
+    select: { id: true }
+  })
+  if (pending.length === 0) return
+
+  const ids = pending.map((s) => s.id)
+  await prisma.recordingSchedule.updateMany({
+    where: { id: { in: ids }, status: 'pending' },
+    data: { status: 'cancelled' }
+  })
+  for (const id of ids) {
+    cancelScheduleTimer(id)
+    emitRecordingEvent({ type: 'schedule-updated', scheduleId: id, status: 'cancelled' })
   }
 }
 
@@ -78,7 +103,7 @@ function serializeRule(row: {
   })
 }
 
-const recordingRulesRoute = new Hono()
+const recordingRulesRoute = new Hono<{ Variables: AuthVariables }>()
   // GET /api/recording-rules
   .get('/', async (c) => {
     const rows = await prisma.recordingRule.findMany({ orderBy: { createdAt: 'desc' } })
@@ -109,22 +134,25 @@ const recordingRulesRoute = new Hono()
       timeStartMinutes: body.timeStartMinutes ?? null,
       timeEndMinutes: body.timeEndMinutes ?? null,
       priority: body.priority ?? 0,
-      avoidDuplicates: body.avoidDuplicates ?? true
+      avoidDuplicates: body.avoidDuplicates ?? false,
+      excludeReruns: body.excludeReruns ?? false,
+      newOnly: body.newOnly ?? false,
+      minDurationMinutes: body.minDurationMinutes ?? 0
     }
 
+    const compiledRegex =
+      ruleForMatch.keywordMode === 'regex' && ruleForMatch.keyword
+        ? compileSafeRuleRegex(ruleForMatch.keyword)
+        : undefined
+    const expandedGenres = ruleForMatch.genres.length > 0 ? new Set(expandGenreFilter(ruleForMatch.genres)) : undefined
+
     const programs = await prisma.program.findMany({
-      where: {
-        startAt: { lt: until },
-        endAt: { gt: since },
-        ...(ruleForMatch.channelIds.length > 0 ? { channelId: { in: ruleForMatch.channelIds } } : {}),
-        ...(ruleForMatch.genres.length > 0 ? { genres: { hasSome: ruleForMatch.genres } } : {}),
-        ...(ruleForMatch.keywordMode === 'literal' && ruleForMatch.keyword
-          ? { title: { contains: ruleForMatch.keyword, mode: 'insensitive' } }
-          : {})
-      }
+      where: buildProgramPrefilterWhere(ruleForMatch, since, until),
+      orderBy: { startAt: 'asc' },
+      take: 2000
     })
 
-    const matched = programs.filter((p) => matches(p, ruleForMatch))
+    const matched = programs.filter((p) => matches(p, ruleForMatch, { regex: compiledRegex, expandedGenres }))
     const limited = matched.slice(0, limit)
 
     const body2 = PreviewRecordingRuleResponseSchema.parse({
@@ -141,43 +169,55 @@ const recordingRulesRoute = new Hono()
     return c.json(body2)
   })
 
-  // POST /api/recording-rules
+  // POST /api/recording-rules (admin only)
   .post('/', zValidator('json', CreateRecordingRuleSchema), async (c) => {
+    const auth = requireAdminIfEnforced(c)
     const body = c.req.valid('json')
 
     validateRegexKeyword(body.keyword, body.keywordMode)
 
-    const row = await prisma.recordingRule.create({
-      data: {
-        name: body.name,
-        enabled: body.enabled ?? true,
-        keyword: body.keyword ?? null,
-        keywordMode: (body.keywordMode ?? 'literal') as 'literal' | 'regex',
-        keywordTarget: (body.keywordTarget ?? 'title') as 'title' | 'title_description',
-        excludeKeyword: body.excludeKeyword ?? null,
-        channelIds: body.channelIds ?? [],
-        genres: body.genres ?? [],
-        dayOfWeek: body.dayOfWeek ?? [],
-        timeStartMinutes: body.timeStartMinutes ?? null,
-        timeEndMinutes: body.timeEndMinutes ?? null,
-        priority: body.priority ?? 0,
-        avoidDuplicates: body.avoidDuplicates ?? true,
-        excludeReruns: body.excludeReruns,
-        newOnly: body.newOnly,
-        marginStartMinutes: body.marginStartMinutes,
-        marginEndMinutes: body.marginEndMinutes,
-        minDurationMinutes: body.minDurationMinutes,
-        keepLatestN: body.keepLatestN,
-        encodeProfileId: body.encodeProfileId
+    let row: Awaited<ReturnType<typeof prisma.recordingRule.create>>
+    try {
+      row = await prisma.recordingRule.create({
+        data: {
+          name: body.name,
+          enabled: body.enabled ?? true,
+          keyword: body.keyword ?? null,
+          keywordMode: (body.keywordMode ?? 'literal') as 'literal' | 'regex',
+          keywordTarget: (body.keywordTarget ?? 'title') as 'title' | 'title_description',
+          excludeKeyword: body.excludeKeyword ?? null,
+          channelIds: body.channelIds ?? [],
+          genres: body.genres ?? [],
+          dayOfWeek: body.dayOfWeek ?? [],
+          timeStartMinutes: body.timeStartMinutes ?? null,
+          timeEndMinutes: body.timeEndMinutes ?? null,
+          priority: body.priority ?? 0,
+          avoidDuplicates: body.avoidDuplicates ?? false,
+          excludeReruns: body.excludeReruns,
+          newOnly: body.newOnly,
+          marginStartMinutes: body.marginStartMinutes,
+          marginEndMinutes: body.marginEndMinutes,
+          minDurationMinutes: body.minDurationMinutes,
+          keepLatestN: body.keepLatestN,
+          encodeProfileId: body.encodeProfileId,
+          createdByUserId: auth?.user.id ?? null
+        }
+      })
+    } catch (err) {
+      const e = err as { code?: string }
+      if (e.code === 'P2003') {
+        throw new HTTPException(400, { message: 'referenced encodeProfileId does not exist' })
       }
-    })
+      throw err
+    }
 
     const rule = serializeRule(row)
 
-    // Fire-and-forget: run matcher for this new rule immediately
-    runRuleMatcher({ ruleIds: [row.id] }).catch((err) => {
-      logger.warn({ module: 'recording-rules', ruleId: row.id, err }, 'post-create matcher failed')
-    })
+    if (row.enabled) {
+      runRuleMatcher({ ruleIds: [row.id] }).catch((err) => {
+        logger.warn({ module: 'recording-rules', ruleId: row.id, err }, 'post-create matcher failed')
+      })
+    }
 
     return c.json(rule, 201)
   })
@@ -190,8 +230,9 @@ const recordingRulesRoute = new Hono()
     return c.json(serializeRule(row))
   })
 
-  // PATCH /api/recording-rules/:id
+  // PATCH /api/recording-rules/:id (admin only)
   .patch('/:id', zValidator('param', IdParamSchema), zValidator('json', UpdateRecordingRuleSchema), async (c) => {
+    requireAdminIfEnforced(c)
     const { id } = c.req.valid('param')
     const body = c.req.valid('json')
 
@@ -230,23 +271,25 @@ const recordingRulesRoute = new Hono()
       }
     })
 
-    const rule = serializeRule(row)
+    if (body.enabled === false) {
+      await cancelPendingSchedulesForRule(id)
+    } else if (row.enabled) {
+      runRuleMatcher({ ruleIds: [id] }).catch((err) => {
+        logger.warn({ module: 'recording-rules', ruleId: id, err }, 'post-update matcher failed')
+      })
+    }
 
-    // Fire-and-forget: re-run matcher for updated rule
-    runRuleMatcher({ ruleIds: [id] }).catch((err) => {
-      logger.warn({ module: 'recording-rules', ruleId: id, err }, 'post-update matcher failed')
-    })
-
-    return c.json(rule)
+    return c.json(serializeRule(row))
   })
 
-  // DELETE /api/recording-rules/:id
+  // DELETE /api/recording-rules/:id (admin only)
   .delete('/:id', zValidator('param', IdParamSchema), async (c) => {
+    requireAdminIfEnforced(c)
     const { id } = c.req.valid('param')
     const existing = await prisma.recordingRule.findUnique({ where: { id } })
     if (!existing) throw new HTTPException(404, { message: 'recording rule not found' })
 
-    // onDelete: SetNull on RecordingSchedule.ruleId is handled by Prisma/Postgres
+    await cancelPendingSchedulesForRule(id)
     await prisma.recordingRule.delete({ where: { id } })
 
     return new Response(null, { status: 204 })

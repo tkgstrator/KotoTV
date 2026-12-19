@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { normalizeTitleForDedup } from './title-normalize'
+import {
+  buildProgramDedupKey,
+  isNewProgramTitle,
+  isRerunTitle,
+  normalizeTitleForDedup
+} from '@server/lib/title-normalize'
 
 // ---------------------------------------------------------------------------
 // Helper: assert two titles normalize to the same string
@@ -110,5 +115,27 @@ describe('normalizeTitleForDedup: distinct titles', () => {
 
   test('different series titles are not equal', () => {
     different('アニメA #01', 'アニメB #01')
+  })
+
+  test('normal Japanese words containing 再 (再会, 再生) are NOT corrupted', () => {
+    expect(normalizeTitleForDedup('運命の再会')).toBe('運命の再会')
+    expect(normalizeTitleForDedup('再生の物語')).toBe('再生の物語')
+    expect(isRerunTitle('運命の再会')).toBe(false)
+    expect(isRerunTitle('再生の物語')).toBe(false)
+  })
+
+  test('ARIB enclosed rerun symbol 🈞 and new symbol 🈟 are detected properly', () => {
+    same('アニメA #01', 'アニメA #01 🈞')
+    expect(isRerunTitle('アニメA #01 🈞')).toBe(true)
+    expect(isRerunTitle('[再] アニメA')).toBe(true)
+    expect(isNewProgramTitle('🈟 新アニメ')).toBe(true)
+    expect(isNewProgramTitle('[新] 新アニメ')).toBe(true)
+    expect(isNewProgramTitle('通常の番組')).toBe(false)
+  })
+
+  test('buildProgramDedupKey keys episodes on title, daily shows on description, and skips empty daily shows', () => {
+    expect(buildProgramDedupKey('アニメX #01', null)).toBe(buildProgramDedupKey('アニメX #01 [リピート]', '別の概要'))
+    expect(buildProgramDedupKey('ニュース7', '今日は晴れ')).not.toBe(buildProgramDedupKey('ニュース7', '今日は雨'))
+    expect(buildProgramDedupKey('ニュース7', null)).toBeNull()
   })
 })

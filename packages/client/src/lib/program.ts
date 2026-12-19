@@ -1,4 +1,4 @@
-import type { ProgramSummary } from '@kototv/server/src/schemas/Channel.dto'
+import type { ProgramSummary } from '@server/schemas/channel.dto'
 import { format } from 'date-fns'
 
 /**

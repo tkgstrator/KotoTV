@@ -1,4 +1,4 @@
-import type { Recording } from '@kototv/server/src/schemas/Recording.dto'
+import type { Recording } from '@server/schemas/recording.dto'
 import { createFileRoute } from '@tanstack/react-router'
 import { addMinutes, startOfHour, subDays, subHours } from 'date-fns'
 import { TriangleAlert } from 'lucide-react'
@@ -8,7 +8,7 @@ import { RecordingPageHeader } from '@/components/recording/recording-page-heade
 import { RecordingsReserveAction } from '@/components/recording/recordings-reserve-action'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useRecordingEvents, useRecordings } from '@/hooks/useRecordings'
+import { useRecordingEvents, useRecordings } from '@/hooks/use-recordings'
 
 export const Route = createFileRoute('/recordings/completed')({
   component: CompletedPage

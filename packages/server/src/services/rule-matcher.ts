@@ -1,10 +1,17 @@
-import { logger } from '../lib/logger'
-import { prisma } from '../lib/prisma'
-import { getJstDayOfWeek, getJstMinutes } from '../lib/timezone'
-import { normalizeTitleForDedup } from '../lib/title-normalize'
-import { emitRecordingEvent } from '../routes/recordings'
+import { expandGenreFilter } from '@server/lib/arib-genre'
+import { logger } from '@server/lib/logger'
+import { prisma } from '@server/lib/prisma'
+import { getJstDayOfWeek, getJstMinutes } from '@server/lib/timezone'
+import {
+  buildProgramDedupKey,
+  isNewProgramTitle,
+  isRerunTitle,
+  normalizeTitleForDedup
+} from '@server/lib/title-normalize'
+import { emitRecordingEvent } from '@server/routes/recordings'
+import { cancelScheduleTimer } from '@server/services/recording-manager'
 
-type ProgramRow = {
+export type ProgramRow = {
   id: string
   channelId: string
   title: string
@@ -14,7 +21,7 @@ type ProgramRow = {
   genres: string[]
 }
 
-type RuleRow = {
+export type RuleRow = {
   id: string
   enabled: boolean
   keyword: string | null
@@ -28,13 +35,58 @@ type RuleRow = {
   timeEndMinutes: number | null
   priority: number
   avoidDuplicates: boolean
+  excludeReruns?: boolean
+  newOnly?: boolean
+  marginStartMinutes?: number
+  marginEndMinutes?: number
+  minDurationMinutes?: number
+  encodeProfileId?: string | null
 }
 
-export function matches(program: ProgramRow, rule: RuleRow): boolean {
+// ---------------------------------------------------------------------------
+// ReDoS-safe regex validation & compilation
+// ---------------------------------------------------------------------------
+
+const NESTED_QUANTIFIER_RE = /\([^)]*[+*?][^)]*\)[+*?{]|\([^)]*\|[^)]*\)[+*?{]/
+const MAX_REGEX_LENGTH = 200
+
+/**
+ * Compile and validate a user-supplied regex keyword, rejecting syntactically
+ * invalid patterns and common catastrophic backtracking (ReDoS) shapes.
+ */
+export function compileSafeRuleRegex(pattern: string): RegExp | null {
+  if (pattern.length > MAX_REGEX_LENGTH) return null
+  if (NESTED_QUANTIFIER_RE.test(pattern)) return null
+  try {
+    return new RegExp(pattern, 'i')
+  } catch {
+    return null
+  }
+}
+
+export function matches(
+  program: ProgramRow,
+  rule: RuleRow,
+  compiled?: { regex?: RegExp | null | undefined; expandedGenres?: Set<string> | undefined }
+): boolean {
   if (!rule.enabled) return false
 
-  // Channel filter (defensive: DB where already handles this)
+  // Channel filter
   if (rule.channelIds.length > 0 && !rule.channelIds.includes(program.channelId)) {
+    return false
+  }
+
+  // Minimum duration filter
+  if (rule.minDurationMinutes && rule.minDurationMinutes > 0) {
+    const durationMin = (program.endAt.getTime() - program.startAt.getTime()) / 60_000
+    if (durationMin < rule.minDurationMinutes) return false
+  }
+
+  // Exclude reruns / new-only filters
+  if (rule.excludeReruns && isRerunTitle(program.title)) {
+    return false
+  }
+  if (rule.newOnly && !isNewProgramTitle(program.title)) {
     return false
   }
 
@@ -49,14 +101,14 @@ export function matches(program: ProgramRow, rule: RuleRow): boolean {
     const mins = getJstMinutes(program.startAt)
     const s = rule.timeStartMinutes
     const e = rule.timeEndMinutes
-    // Handle day-crossing windows (e.g. 22:00–02:00)
     const inRange = s <= e ? mins >= s && mins <= e : mins >= s || mins <= e
     if (!inRange) return false
   }
 
-  // Genre filter
+  // Genre filter (supports ARIB numeric lv1 codes, major labels, and sub-labels)
   if (rule.genres.length > 0) {
-    const hasMatch = program.genres.some((g) => rule.genres.includes(g))
+    const allowed = compiled?.expandedGenres ?? new Set(expandGenreFilter(rule.genres))
+    const hasMatch = program.genres.some((g) => allowed.has(g))
     if (!hasMatch) return false
   }
 
@@ -72,13 +124,8 @@ export function matches(program: ProgramRow, rule: RuleRow): boolean {
       rule.keywordTarget === 'title_description' ? `${program.title} ${program.description ?? ''}` : program.title
 
     if (rule.keywordMode === 'regex') {
-      try {
-        const re = new RegExp(rule.keyword, 'i')
-        if (!re.test(searchIn)) return false
-      } catch {
-        // Invalid regex should have been caught at save time; skip match
-        return false
-      }
+      const re = compiled && 'regex' in compiled ? compiled.regex : compileSafeRuleRegex(rule.keyword)
+      if (!re?.test(searchIn)) return false
     } else {
       if (!searchIn.toLowerCase().includes(rule.keyword.toLowerCase())) return false
     }
@@ -87,71 +134,143 @@ export function matches(program: ProgramRow, rule: RuleRow): boolean {
   return true
 }
 
-async function resolveConflicts(): Promise<void> {
-  const tunerCount = await import('../services/mirakc-client').then((m) => m.mirakcClient.getAvailableTunerCount())
+/**
+ * Build a Prisma `where` prefilter for candidate programs matching a rule.
+ * Correctly handles `title_description` via OR and expands ARIB genre codes/majors.
+ */
+export function buildProgramPrefilterWhere(rule: RuleRow, since: Date, until: Date) {
+  const expandedGenres = rule.genres.length > 0 ? expandGenreFilter(rule.genres) : []
 
-  // Find all pending schedules ordered by startAt
-  const pending = await prisma.recordingSchedule.findMany({
-    where: { status: 'pending' },
-    orderBy: { startAt: 'asc' }
+  const keywordClause =
+    rule.keywordMode === 'literal' && rule.keyword
+      ? rule.keywordTarget === 'title_description'
+        ? {
+            OR: [
+              { title: { contains: rule.keyword, mode: 'insensitive' as const } },
+              { description: { contains: rule.keyword, mode: 'insensitive' as const } }
+            ]
+          }
+        : { title: { contains: rule.keyword, mode: 'insensitive' as const } }
+      : {}
+
+  return {
+    startAt: { lt: until },
+    endAt: { gt: since },
+    ...(rule.channelIds.length > 0 ? { channelId: { in: rule.channelIds } } : {}),
+    ...(expandedGenres.length > 0 ? { genres: { hasSome: expandedGenres } } : {}),
+    ...keywordClause
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sweep-line greedy tuner conflict resolver
+// ---------------------------------------------------------------------------
+
+export function selectNonConflictingSchedules(
+  items: Array<{ id: string; startAt: Date; endAt: Date; priority: number; isManual: boolean }>,
+  tunerCount: number
+): string[] {
+  if (tunerCount <= 0) return items.map((s) => s.id)
+
+  // Order highest priority first: manual schedules always outrank rule schedules.
+  const ordered = [...items].sort((a, b) => {
+    if (a.isManual !== b.isManual) return a.isManual ? -1 : 1
+    if (a.priority !== b.priority) return b.priority - a.priority
+    const startDiff = a.startAt.getTime() - b.startAt.getTime()
+    if (startDiff !== 0) return startDiff
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
   })
 
-  // Group overlapping schedules
-  // For each schedule, find others that overlap its time window
-  const toFail: string[] = []
+  const accepted: Array<{ startMs: number; endMs: number }> = []
+  const failedIds: string[] = []
 
-  // Simple time-slot based conflict detection:
-  // Collect all unique time points, then for each slot count concurrent schedules
-  // Manual schedules (ruleId = null) get priority = +Infinity
-  const schedules = pending.map((s) => ({
-    id: s.id,
-    startAt: s.startAt,
-    endAt: s.endAt,
-    priority: s.ruleId === null ? Number.MAX_SAFE_INTEGER : 0,
-    ruleId: s.ruleId
-  }))
+  for (const cand of ordered) {
+    const candStart = cand.startAt.getTime()
+    const candEnd = cand.endAt.getTime()
 
-  // Fetch priorities from rules
-  const ruleIds = [...new Set(schedules.map((s) => s.ruleId).filter((id): id is string => id !== null))]
-  if (ruleIds.length > 0) {
-    const rules = await prisma.recordingRule.findMany({
-      where: { id: { in: ruleIds } },
-      select: { id: true, priority: true }
-    })
-    const priorityMap = new Map(rules.map((r) => [r.id, r.priority]))
-    for (const s of schedules) {
-      if (s.ruleId !== null) {
-        s.priority = priorityMap.get(s.ruleId) ?? 0
+    // Collect sweep events for all accepted intervals overlapping [candStart, candEnd)
+    const events: Array<{ t: number; delta: number }> = []
+    for (const acc of accepted) {
+      if (acc.startMs < candEnd && acc.endMs > candStart) {
+        events.push({ t: Math.max(acc.startMs, candStart), delta: 1 })
+        events.push({ t: Math.min(acc.endMs, candEnd), delta: -1 })
       }
     }
-  }
+    // End (-1) before start (+1) at equal timestamps (half-open intervals [start, end))
+    events.sort((a, b) => (a.t !== b.t ? a.t - b.t : a.delta - b.delta))
 
-  // For each schedule, count how many higher-or-equal priority schedules overlap it
-  for (const sched of schedules) {
-    const overlapping = schedules.filter(
-      (other) => other.id !== sched.id && other.startAt < sched.endAt && other.endAt > sched.startAt
-    )
+    let concurrent = 0
+    let peak = 0
+    for (const ev of events) {
+      concurrent += ev.delta
+      if (concurrent > peak) peak = concurrent
+    }
 
-    // Count how many overlap with higher priority than this one
-    const higherPriority = overlapping.filter((o) => o.priority > sched.priority)
-    if (higherPriority.length >= tunerCount) {
-      toFail.push(sched.id)
+    if (peak + 1 > tunerCount) {
+      failedIds.push(cand.id)
+    } else {
+      accepted.push({ startMs: candStart, endMs: candEnd })
     }
   }
+
+  return failedIds
+}
+
+async function resolveConflicts(): Promise<void> {
+  const tunerCount = await import('@server/services/mirakc-client').then((m) => m.mirakcClient.getAvailableTunerCount())
+
+  const pending = await prisma.recordingSchedule.findMany({
+    where: { status: 'pending' },
+    orderBy: { startAt: 'asc' },
+    include: {
+      rule: { select: { priority: true } }
+    }
+  })
+
+  const toFail = selectNonConflictingSchedules(
+    pending.map((s) => ({
+      id: s.id,
+      startAt: s.startAt,
+      endAt: s.endAt,
+      isManual: s.isManual,
+      priority: s.isManual ? Number.MAX_SAFE_INTEGER : (s.rule?.priority ?? 0)
+    })),
+    tunerCount
+  )
 
   if (toFail.length > 0) {
     await prisma.recordingSchedule.updateMany({
-      where: { id: { in: toFail } },
+      where: { id: { in: toFail }, status: 'pending' },
       data: { status: 'failed', failureReason: 'tuner_conflict' }
     })
+    for (const id of toFail) {
+      cancelScheduleTimer(id)
+      emitRecordingEvent({ type: 'schedule-updated', scheduleId: id, status: 'failed' })
+    }
     logger.info(
-      { module: 'rule-matcher', failedCount: toFail.length },
+      { module: 'rule-matcher', failedCount: toFail.length, tunerCount },
       'conflict resolution: marked schedules as failed'
     )
   }
 }
 
-export async function runRuleMatcher(options?: {
+// ---------------------------------------------------------------------------
+// Serialized rule-matcher execution
+// ---------------------------------------------------------------------------
+
+let matcherChain: Promise<unknown> = Promise.resolve()
+
+export function runRuleMatcher(options?: {
+  ruleIds?: string[]
+  sinceMs?: number
+  untilMs?: number
+}): Promise<{ created: number; skipped: number }> {
+  const task = matcherChain.then(() => runRuleMatcherInternal(options))
+  matcherChain = task.catch(() => {})
+  return task
+}
+
+async function runRuleMatcherInternal(options?: {
   ruleIds?: string[]
   sinceMs?: number
   untilMs?: number
@@ -166,49 +285,67 @@ export async function runRuleMatcher(options?: {
     where: {
       enabled: true,
       ...(options?.ruleIds ? { id: { in: options.ruleIds } } : {})
-    }
+    },
+    orderBy: [{ priority: 'desc' }, { createdAt: 'asc' }]
   })
 
-  let created = 0
-  let skipped = 0
+  let totalCreated = 0
+  let totalSkipped = 0
 
   for (const rule of rules) {
+    const compiledRegex = rule.keywordMode === 'regex' && rule.keyword ? compileSafeRuleRegex(rule.keyword) : undefined
+    if (rule.keywordMode === 'regex' && rule.keyword && !compiledRegex) {
+      logger.warn({ module: 'rule-matcher', ruleId: rule.id }, 'skipping rule with invalid/unsafe regex')
+      continue
+    }
+
+    const expandedGenres = rule.genres.length > 0 ? new Set(expandGenreFilter(rule.genres)) : undefined
     const candidates = await prisma.program.findMany({
-      where: {
-        startAt: { lt: until },
-        endAt: { gt: since },
-        ...(rule.channelIds.length > 0 ? { channelId: { in: rule.channelIds } } : {}),
-        ...(rule.genres.length > 0 ? { genres: { hasSome: rule.genres } } : {}),
-        // For literal keyword, pre-filter at DB level for performance
-        ...(rule.keywordMode === 'literal' && rule.keyword
-          ? { title: { contains: rule.keyword, mode: 'insensitive' } }
-          : {})
-      }
+      where: buildProgramPrefilterWhere(rule, since, until),
+      orderBy: { startAt: 'asc' }
     })
 
-    const matched = candidates.filter((p) => matches(p, rule))
+    const matched = candidates.filter((p) => matches(p, rule, { regex: compiledRegex, expandedGenres }))
+
+    // Single bulk fetch per rule for deduplication (eliminates N+1 query inside loop)
+    const seenDedupKeys = new Set<string>()
+    const seenNormalizedTitles = new Set<string>()
+    if (rule.avoidDuplicates && matched.length > 0) {
+      const windowStart = new Date(Date.now() - 60 * 86_400_000)
+      const windowEnd = new Date(Date.now() + 60 * 86_400_000)
+      const existing = await prisma.recordingSchedule.findMany({
+        where: {
+          ruleId: rule.id,
+          status: { in: ['pending', 'recording', 'completed'] },
+          startAt: { gte: windowStart, lte: windowEnd }
+        },
+        select: { title: true, dedupKey: true }
+      })
+      for (const s of existing) {
+        if (s.dedupKey) seenDedupKeys.add(s.dedupKey)
+        seenNormalizedTitles.add(normalizeTitleForDedup(s.title))
+      }
+    }
+
+    let ruleCreated = 0
+    const marginStartMs = (rule.marginStartMinutes ?? 0) * 60_000
+    const marginEndMs = (rule.marginEndMinutes ?? 0) * 60_000
 
     for (const program of matched) {
-      // avoidDuplicates: fetch candidates for this rule within a ±60-day window,
-      // then compare normalized titles to catch rerun variants (e.g. "[リピート]" suffix).
-      if (rule.avoidDuplicates) {
-        const windowStart = new Date(Date.now() - 60 * 86_400_000)
-        const windowEnd = new Date(Date.now() + 60 * 86_400_000)
-        const dedupCandidates = await prisma.recordingSchedule.findMany({
-          where: {
-            ruleId: rule.id,
-            status: { in: ['pending', 'recording', 'completed'] },
-            startAt: { gte: windowStart, lte: windowEnd }
-          },
-          select: { id: true, title: true, startAt: true }
-        })
-        const normalizedTitle = normalizeTitleForDedup(program.title)
-        const duplicate = dedupCandidates.find((s) => normalizeTitleForDedup(s.title) === normalizedTitle)
-        if (duplicate) {
-          skipped++
+      const dedupKey = buildProgramDedupKey(program.title, program.description)
+
+      if (rule.avoidDuplicates && dedupKey !== null) {
+        const isDuplicate =
+          seenDedupKeys.has(dedupKey) ||
+          (dedupKey.startsWith('ep:') && seenNormalizedTitles.has(normalizeTitleForDedup(program.title)))
+        if (isDuplicate) {
+          totalSkipped++
           continue
         }
       }
+
+      const startAt = new Date(program.startAt.getTime() - marginStartMs)
+      const endAt = new Date(program.endAt.getTime() + marginEndMs)
 
       try {
         await prisma.recordingSchedule.create({
@@ -216,54 +353,67 @@ export async function runRuleMatcher(options?: {
             channelId: program.channelId,
             programId: program.id,
             title: program.title,
-            startAt: program.startAt,
-            endAt: program.endAt,
-            ruleId: rule.id
+            startAt,
+            endAt,
+            isManual: false,
+            dedupKey,
+            ruleId: rule.id,
+            encodeProfileId: rule.encodeProfileId
           }
         })
-        created++
+        if (dedupKey) seenDedupKeys.add(dedupKey)
+        seenNormalizedTitles.add(normalizeTitleForDedup(program.title))
+        ruleCreated++
+        totalCreated++
       } catch (err) {
         const e = err as { code?: string }
-        // P2002 = unique constraint violation (ruleId + programId already exists)
         if (e.code === 'P2002') {
-          skipped++
+          totalSkipped++
         } else {
           throw err
         }
       }
     }
 
-    if (created > 0) {
-      emitRecordingEvent({ type: 'rule-matched', ruleId: rule.id, createdCount: created })
+    if (ruleCreated > 0) {
+      emitRecordingEvent({ type: 'rule-matched', ruleId: rule.id, createdCount: ruleCreated })
     }
   }
 
   await resolveConflicts()
 
-  logger.info({ module: 'rule-matcher', created, skipped }, 'rule matcher run complete')
-  return { created, skipped }
+  logger.info({ module: 'rule-matcher', created: totalCreated, skipped: totalSkipped }, 'rule matcher run complete')
+  return { created: totalCreated, skipped: totalSkipped }
 }
 
 let _matcherTimer: ReturnType<typeof setTimeout> | null = null
 let _matcherRunning: Promise<unknown> | null = null
+let _matcherStopped = false
 
 export function startRuleMatcherScheduler(): void {
   const INTERVAL_MS = 30 * 60 * 1000
+  _matcherStopped = false
 
   const tick = async () => {
+    if (_matcherStopped) return
     _matcherRunning = runRuleMatcher().catch((err) => {
       logger.warn({ module: 'rule-matcher', err }, 'scheduled rule matcher run failed')
     })
     await _matcherRunning
     _matcherRunning = null
-    _matcherTimer = setTimeout(tick, INTERVAL_MS)
+    if (!_matcherStopped) {
+      _matcherTimer = setTimeout(tick, INTERVAL_MS)
+      _matcherTimer.unref?.()
+    }
   }
 
   _matcherTimer = setTimeout(tick, INTERVAL_MS)
+  _matcherTimer.unref?.()
   logger.info({ module: 'rule-matcher', intervalMs: INTERVAL_MS }, 'rule matcher scheduler started')
 }
 
 export async function stopRuleMatcherScheduler(): Promise<void> {
+  _matcherStopped = true
   if (_matcherTimer !== null) {
     clearTimeout(_matcherTimer)
     _matcherTimer = null

@@ -36,14 +36,22 @@ export const RecordingSchema = z.object({
 
 export const CreateRecordingScheduleSchema = z
   .object({
-    channelId: z.string().min(1),
-    programId: z.string().min(1),
-    title: z.string().min(1),
+    channelId: z.string().regex(/^\d{1,15}$/, 'channelId must be numeric'),
+    programId: z.string().trim().min(1).max(100),
+    title: z.string().trim().min(1).max(200),
     startAt: z.string().datetime(),
     endAt: z.string().datetime(),
     encodeProfileId: z.string().uuid().nullable().optional()
   })
   .refine((v) => new Date(v.endAt) > new Date(v.startAt), { message: 'endAt must be after startAt' })
+  .refine((v) => new Date(v.endAt).getTime() - new Date(v.startAt).getTime() <= 24 * 60 * 60 * 1000, {
+    message: 'recording duration cannot exceed 24 hours'
+  })
+
+export const RecordingListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+  offset: z.coerce.number().int().min(0).optional()
+})
 
 export const RecordingListResponseSchema = z.object({
   schedules: z.array(RecordingScheduleSchema),

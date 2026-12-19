@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { app } from '../app'
-import { prisma } from '../lib/prisma'
-import { BenchmarkResponseSchema } from '../schemas/EncodeProfile.dto'
+import { app } from '@server/app'
+import { prisma } from '@server/lib/prisma'
+import { BenchmarkResponseSchema } from '@server/schemas/encode-profile.dto'
 
 // ---------------------------------------------------------------------------
 // Spawn stubbing — same pattern as encode-benchmark.test.ts.
@@ -198,7 +198,7 @@ describe('POST /api/encode-profiles/benchmark', () => {
       }
     }))
 
-    const { benchmarkProfile } = await import('../services/encode-benchmark')
+    const { benchmarkProfile } = await import('@server/services/encode-benchmark')
     let firstRun: Promise<unknown> | null = null
     try {
       firstRun = benchmarkProfile({

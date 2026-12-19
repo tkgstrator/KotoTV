@@ -16,16 +16,17 @@ import {
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
-import { useDeleteRecordingRule, useRecordingRules, useUpdateRecordingRule } from '@/hooks/useRecordingRules'
+import { useCanManageServer } from '@/hooks/use-auth'
+import { useDeleteRecordingRule, useRecordingRules, useUpdateRecordingRule } from '@/hooks/use-recording-rules'
 import { DOW_LABELS, minutesToHHMM } from '@/lib/recording-rules'
 import { cn } from '@/lib/utils'
-import type { RecordingRule } from '@/types/RecordingRule'
+import type { RecordingRule } from '@/types/recording-rule'
 
 export const Route = createFileRoute('/recordings/rules/')({
   component: RecordingRulesPage
 })
 
-function EnabledToggle({ rule }: { rule: RecordingRule }) {
+function EnabledToggle({ rule, disabled }: { rule: RecordingRule; disabled?: boolean }) {
   const update = useUpdateRecordingRule()
   return (
     <Switch
@@ -37,7 +38,7 @@ function EnabledToggle({ rule }: { rule: RecordingRule }) {
         )
       }}
       aria-label={rule.enabled ? '無効にする' : '有効にする'}
-      disabled={update.isPending}
+      disabled={disabled || update.isPending}
     />
   )
 }
@@ -77,7 +78,7 @@ function DeleteRuleButton({ rule }: { rule: RecordingRule }) {
   )
 }
 
-function RuleRow({ rule }: { rule: RecordingRule }) {
+function RuleRow({ rule, canEdit }: { rule: RecordingRule; canEdit: boolean }) {
   const navigate = useNavigate()
 
   const dowLabel = rule.dayOfWeek.length === 7 ? '毎日' : rule.dayOfWeek.map((d) => DOW_LABELS[d]).join('')
@@ -104,14 +105,15 @@ function RuleRow({ rule }: { rule: RecordingRule }) {
     >
       {/* enabled — stop propagation so toggle doesn't trigger row nav */}
       <div className='flex items-center'>
-        <EnabledToggle rule={rule} />
+        <EnabledToggle rule={rule} disabled={!canEdit} />
       </div>
 
       {/* name + keyword — clickable area */}
       <button
         type='button'
-        className='flex min-w-0 flex-1 flex-col gap-0.5 text-left sm:flex-initial'
-        onClick={() => navigate({ to: '/recordings/rules/$id', params: { id: rule.id } })}
+        className='flex min-w-0 flex-1 flex-col gap-0.5 text-left disabled:cursor-default sm:flex-initial'
+        disabled={!canEdit}
+        onClick={() => canEdit && navigate({ to: '/recordings/rules/$id', params: { id: rule.id } })}
         aria-label={`ルール「${rule.name}」を編集`}
       >
         <span className='truncate text-body font-semibold text-foreground'>{rule.name}</span>
@@ -138,17 +140,21 @@ function RuleRow({ rule }: { rule: RecordingRule }) {
 
       {/* actions */}
       <div className='flex items-center justify-end gap-1'>
-        <Link to='/recordings/rules/$id' params={{ id: rule.id }}>
-          <Button
-            variant='ghost'
-            size='icon'
-            className='size-9 text-muted-foreground hover:text-foreground'
-            aria-label='編集'
-          >
-            <Pencil className='size-4' />
-          </Button>
-        </Link>
-        <DeleteRuleButton rule={rule} />
+        {canEdit && (
+          <>
+            <Link to='/recordings/rules/$id' params={{ id: rule.id }}>
+              <Button
+                variant='ghost'
+                size='icon'
+                className='size-9 text-muted-foreground hover:text-foreground'
+                aria-label='編集'
+              >
+                <Pencil className='size-4' />
+              </Button>
+            </Link>
+            <DeleteRuleButton rule={rule} />
+          </>
+        )}
       </div>
     </div>
   )
@@ -250,10 +256,8 @@ const DUMMY_RULES: RecordingRule[] = [
 ]
 
 function RecordingRulesPage() {
+  const canManageServer = useCanManageServer()
   const { data, isPending, isError } = useRecordingRules()
-  // Fall back to dummy rules so the screen isn't empty before the API
-  // endpoints land. Once the backend returns a non-empty list this just
-  // passes the real data through untouched.
   const realRules = data?.rules ?? []
   const rules = realRules.length > 0 ? realRules : DUMMY_RULES
 
@@ -262,12 +266,14 @@ function RecordingRulesPage() {
       <RecordingPageHeader
         ariaLabel='録画ルールヘッダー'
         action={
-          <Link to='/recordings/rules/new'>
-            <Button size='sm' className='h-8 gap-1.5 px-3 text-footnote'>
-              <Plus className='size-4' />
-              新規ルール
-            </Button>
-          </Link>
+          canManageServer ? (
+            <Link to='/recordings/rules/new'>
+              <Button size='sm' className='h-8 gap-1.5 px-3 text-footnote'>
+                <Plus className='size-4' />
+                新規ルール
+              </Button>
+            </Link>
+          ) : undefined
         }
       />
 
@@ -308,7 +314,7 @@ function RecordingRulesPage() {
       {!isPending && !isError && rules.length > 0 && (
         <section aria-label='録画ルール一覧' className='pb-16'>
           {rules.map((rule) => (
-            <RuleRow key={rule.id} rule={rule} />
+            <RuleRow key={rule.id} rule={rule} canEdit={canManageServer} />
           ))}
         </section>
       )}

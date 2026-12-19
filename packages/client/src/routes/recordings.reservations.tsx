@@ -5,7 +5,7 @@ import { useState } from 'react'
 import { RecordingsReserveAction } from '@/components/recording/recordings-reserve-action'
 import { SegmentedFilter } from '@/components/shared/segmented-filter'
 import { StatusChip } from '@/components/shared/status-chip'
-import { PageHeader } from '@/components/shell/PageHeader'
+import { PageHeader } from '@/components/shell/page-header'
 
 export const Route = createFileRoute('/recordings/reservations')({
   component: ReservationsPage

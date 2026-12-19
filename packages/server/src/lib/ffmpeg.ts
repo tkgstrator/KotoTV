@@ -2,8 +2,8 @@
 // All encoder flag tuning lives here; never inline flags in transcoder.ts.
 
 import { existsSync, readdirSync } from 'node:fs'
-import { env } from './config'
-import { logger } from './logger'
+import { env } from '@server/lib/config'
+import { logger } from '@server/lib/logger'
 
 const vaapiLogger = logger.child({ module: 'ffmpeg-vaapi' })
 
@@ -13,21 +13,6 @@ const vaapiLogger = logger.child({ module: 'ffmpeg-vaapi' })
 
 let cachedVaapiDevice: string | undefined
 
-/**
- * Resolve the VAAPI render-node path to pass to FFmpeg.
- *
- * Priority:
- *   1. VAAPI_DEVICE env if it exists on disk.
- *   2. /dev/dri/renderD128 (historical default) if it exists.
- *   3. The first /dev/dri/renderD* node present at lookup time.
- *   4. Fall back to the configured VAAPI_DEVICE value even if missing — let
- *      FFmpeg produce the "No VA display found" error so the operator sees a
- *      concrete reason.
- *
- * Cached per-process: resolved once on first call. The render-node layout
- * doesn't change without a reboot, and re-scanning /dev/dri on every FFmpeg
- * spawn is wasted syscalls.
- */
 export function resolveVaapiDevice(fsOverride?: {
   existsSync: (p: string) => boolean
   readdirSync: (p: string) => string[]
@@ -87,7 +72,6 @@ export type Codec = 'avc' | 'hevc'
 export type Quality = 'low' | 'mid' | 'high'
 export type RateControl = 'cbr' | 'vbr' | 'cqp'
 
-// Recording-only resolution types. Live path never uses these.
 export type Resolution = 'hd1080' | 'hd720' | 'sd480'
 export const RESOLUTION_DIMENSIONS: Record<Resolution, { width: number; height: number }> = {
   hd1080: { width: 1920, height: 1080 },
@@ -115,88 +99,96 @@ export function resolutionFor(quality: Quality): string {
 }
 
 export type FfmpegArgsOptions = {
-  /** Hardware acceleration backend. Dispatched by HW_ACCEL_TYPE env at call site. */
   hwAccel: HwAccel
-  /** Video codec: 'avc' (H.264) or 'hevc' (H.265). */
   codec: Codec
-  /** Quality preset determining resolution, bitrate, and fps. */
   quality: Quality
-  /** Absolute path to the session HLS output directory (must exist before FFmpeg starts). */
   outputDir: string
+  /** Optional mirakc HTTP stream URL; defaults to pipe:0 when omitted (mock/test mode). */
+  inputUrl?: string
+  /** X-Mirakurun-Priority header for direct HTTP input. Default: 0. */
+  mirakurunPriority?: number
   /** Length of each HLS segment in seconds. Default: 2. */
   segmentSeconds?: number
   /** Maximum number of segments kept in the playlist. Default: 6. */
   listSize?: number
+  /** Low-latency encoding mode (disable B-frames, flush packets immediately). */
+  lowLatency?: boolean
   /** Video bitrate override in kbps. Defaults from quality preset. */
   videoBitrate?: number
   /** Audio bitrate in kbps (appended as `<n>k`). Default: 128. */
   audioBitrate?: number
-  /**
-   * Recording-only. When false, apply a scale filter to the target resolution.
-   * Live path (streamManager.acquireLive / transcoder.ts) must NOT pass this field.
-   * Default: true (preserve source resolution, same as legacy behaviour).
-   */
+  /** Recording-only scale control. */
   keepOriginalResolution?: boolean
-  /**
-   * Recording-only. Only consulted when keepOriginalResolution === false.
-   * Live path must NOT pass this field.
-   */
   resolution?: Resolution
-  /**
-   * Rate-control mode. Default: 'vbr'.
-   * Live path defaults are VBR so flag output is byte-identical to pre-refactor.
-   */
   rateControl?: RateControl
-  /** QP/CQ value used when rateControl === 'cqp'. Default: 23. */
   qpValue?: number
 }
 
 /**
  * Build the FFmpeg argument array for a live HLS transcode session.
  *
- * Input is always `pipe:0` (stdin); the caller is responsible for piping
- * the Mirakc MPEG-TS stream into the spawned process.
+ * When `inputUrl` is provided, FFmpeg reads directly from mirakc over HTTP
+ * (no `-reconnect*` flags to avoid PTS discontinuities on live streams).
+ * Otherwise input defaults to `pipe:0` for synthetic/mock streams.
  *
- * LIVE-PATH GUARD: keepOriginalResolution and resolution are recording-only.
- * Live callers must not pass them. See plan: encode-profile-resolution-and-benchmark.md
- *
- * Argument order:
- *   -y → hwPreInput → -i pipe:0 → map → -s -r -c:v [-preset] [-tune] [-tag:v] -b:v → -c:a -b:a → -f hls …
- *
- * @returns Argument array suitable for `Bun.spawn(['ffmpeg', ...buildFfmpegArgs(opts)])`.
+ * HEVC streams emit fMP4 HLS segments (`init.mp4` + `%06d.m4s`) with `-tag:v hvc1`
+ * for full Apple AVPlayer / AirPlay 2 / hls.js compatibility.
  */
 export function buildFfmpegArgs(opts: FfmpegArgsOptions): string[] {
-  const { hwAccel, codec, quality, outputDir, segmentSeconds = 2, listSize = 6, audioBitrate = 128 } = opts
+  const {
+    hwAccel,
+    codec,
+    quality,
+    outputDir,
+    inputUrl,
+    mirakurunPriority = 0,
+    segmentSeconds = 2,
+    listSize = 6,
+    lowLatency = false,
+    audioBitrate = 128
+  } = opts
 
   const preset = QUALITY_PRESETS[quality]
   const videoBitrate = opts.videoBitrate ?? preset.bitrate
   const keepOriginalResolution = opts.keepOriginalResolution !== false
   const rateControl = opts.rateControl ?? 'vbr'
   const qpValue = opts.qpValue ?? 23
-
-  // -y: overwrite output files without prompting (safe on tmpfs session dirs)
-  const overwrite = ['-y']
-
-  // Hardware-accelerator-specific flags that must appear before -i
-  const hwPreInput = buildHwPreInput(hwAccel)
-
-  const input = ['-i', 'pipe:0']
-
-  // Map first video and audio stream; ignore any additional PIDs in the TS
-  const mapping = ['-map', '0:v:0', '-map', '0:a:0']
-
-  // Resolution, frame-rate scaling, and keyframe interval — common to all codecs.
-  // GOP = fps * segmentSeconds lines up one keyframe per HLS segment, which
-  // minimises libx264 I-frame work while still letting `-hls_time` cut clean
-  // segment boundaries. libx264 defaults to GOP 250 (~8s) without this.
   const gop = preset.fps * segmentSeconds
 
-  // When keepOriginalResolution is false (recording path only), drop -s and let
-  // the scale filter handle dimensions. When true (live path default), keep -s
-  // from the quality preset so existing behaviour is preserved.
-  const sizeFlag = keepOriginalResolution ? ['-s', `${preset.width}x${preset.height}`] : []
+  const overwrite = ['-y']
+  const hwPreInput = buildHwPreInput(hwAccel)
 
-  const scaleFlags = [
+  const input = inputUrl
+    ? [
+        '-headers',
+        `X-Mirakurun-Priority: ${mirakurunPriority}\r\n`,
+        '-user_agent',
+        'KotoTV',
+        '-rw_timeout',
+        '15000000',
+        '-probesize',
+        '1500000',
+        '-analyzeduration',
+        '1500000',
+        '-fflags',
+        '+discardcorrupt',
+        '-i',
+        inputUrl
+      ]
+    : ['-i', 'pipe:0']
+
+  // Optional audio mapping (`?`) prevents FFmpeg crashes on channels without an audio PID.
+  const mapping = ['-map', '0:v:0', '-map', '0:a:0?']
+
+  // VAAPI must scale inside the single `-vf` chain (never `-s` after `hwupload`).
+  const targetDims =
+    !keepOriginalResolution && opts.resolution
+      ? RESOLUTION_DIMENSIONS[opts.resolution]
+      : { width: preset.width, height: preset.height }
+
+  const sizeFlag = hwAccel !== 'vaapi' && keepOriginalResolution ? ['-s', `${preset.width}x${preset.height}`] : []
+
+  const timingFlags = [
     ...sizeFlag,
     '-r',
     String(preset.fps),
@@ -208,92 +200,97 @@ export function buildFfmpegArgs(opts: FfmpegArgsOptions): string[] {
     '0'
   ]
 
-  const videoFlags = buildVideoFlags(
+  const videoFlags = buildVideoFlags({
     hwAccel,
     codec,
     videoBitrate,
     rateControl,
     qpValue,
-    keepOriginalResolution,
-    keepOriginalResolution ? undefined : opts.resolution
-  )
+    keep: keepOriginalResolution,
+    targetDims,
+    gop,
+    deinterlace: true,
+    zeroBFrames: lowLatency
+  })
 
-  const audioFlags = ['-c:a', 'aac', '-b:a', `${audioBitrate}k`]
+  // Downmix Japanese broadcast 5.1ch / dual-mono changes cleanly to stereo AAC,
+  // and align initial audio PTS with video so fMP4 segments don't start with an audio gap.
+  const audioFlags = ['-c:a', 'aac', '-ac', '2', '-b:a', `${audioBitrate}k`, '-af', 'aresample=async=1:first_pts=0']
+  const lowLatencyMuxFlags = lowLatency ? ['-muxdelay', '0', '-flush_packets', '1'] : []
 
-  // HLS muxer output
+  const hlsSegmentFlags =
+    codec === 'hevc'
+      ? [
+          '-hls_segment_type',
+          'fmp4',
+          '-hls_fmp4_init_filename',
+          'init.mp4',
+          '-hls_segment_filename',
+          `${outputDir}/%06d.m4s`
+        ]
+      : ['-hls_segment_filename', `${outputDir}/%06d.ts`]
+
   const hlsFlags = [
+    ...lowLatencyMuxFlags,
     '-f',
     'hls',
     '-hls_time',
     String(segmentSeconds),
     '-hls_list_size',
     String(listSize),
-    // delete_segments: prune old .ts files so tmpfs never fills
-    // append_list:     keep appending to the playlist (live mode)
-    // independent_segments: every segment can be decoded independently
     '-hls_flags',
-    'delete_segments+append_list+independent_segments',
-    '-hls_segment_filename',
-    `${outputDir}/%04d.ts`,
+    'delete_segments+independent_segments+temp_file',
+    ...hlsSegmentFlags,
     `${outputDir}/playlist.m3u8`
   ]
 
-  return [...overwrite, ...hwPreInput, ...input, ...mapping, ...scaleFlags, ...videoFlags, ...audioFlags, ...hlsFlags]
+  return [...overwrite, ...hwPreInput, ...input, ...mapping, ...timingFlags, ...videoFlags, ...audioFlags, ...hlsFlags]
 }
 
-export type RecordArgsOptions = {
-  /** Absolute path to the output .tmp.mp4 file. Caller renames to .mp4 on success. */
-  outputPath: string
-}
-
-/**
- * Build FFmpeg args for stream-copy recording (no re-encode, just remux to MP4).
- * Input is always pipe:0.
- * `-movflags +faststart` moves the moov atom to the front of the file on finalise;
- * this is safe because we write to a .tmp.mp4 then rename on completion, giving
- * FFmpeg a chance to flush the full atom before the caller does the rename.
- */
-export function buildRecordArgs(opts: RecordArgsOptions): string[] {
-  return ['-i', 'pipe:0', '-c', 'copy', '-f', 'mp4', '-movflags', '+faststart', '-y', opts.outputPath]
-}
-
-export type RecordingHlsArgsOptions = {
-  /** Absolute path to the recorded MP4 file used as input. */
-  inputPath: string
-  /** Absolute path to the session HLS output directory (must exist before FFmpeg starts). */
-  outputDir: string
+export type DirectStreamArgsOptions = {
+  hwAccel: HwAccel
   codec: Codec
   quality: Quality
-  hwAccel: HwAccel
-  /** Video bitrate override in kbps. Defaults from quality preset. */
+  inputUrl?: string
+  mirakurunPriority?: number
   videoBitrate?: number
-  /** Audio bitrate in kbps. Default: 128. */
   audioBitrate?: number
-  /** Length of each HLS segment in seconds. Default: 2. */
-  segmentSeconds?: number
 }
 
 /**
- * Build FFmpeg args for transcoding a recording file to VOD HLS.
- * Input is a file path (not pipe:0).
- * Uses -hls_playlist_type vod and -hls_list_size 0 so all segments are retained.
- * No -re flag: transcode as fast as possible (not live rate).
+ * Build FFmpeg args for LL-HLS fragmented MP4 stdout output (consumed by LlHlsMuxer).
+ * Emits ~0.33s moof+mdat parts with 2s keyframe intervals and zero B-frames.
  */
-export function buildRecordingHlsArgs(opts: RecordingHlsArgsOptions): string[] {
-  const { inputPath, outputDir, codec, quality, hwAccel, audioBitrate = 128, segmentSeconds = 2 } = opts
-
+export function buildLlHlsFmp4Args(opts: DirectStreamArgsOptions): string[] {
+  const { hwAccel, codec, quality, inputUrl, mirakurunPriority = 0, audioBitrate = 128 } = opts
   const preset = QUALITY_PRESETS[quality]
   const videoBitrate = opts.videoBitrate ?? preset.bitrate
+  const gop = preset.fps * 2 // 2s full segment (6 parts × ~0.33s)
 
-  const overwrite = ['-y']
   const hwPreInput = buildHwPreInput(hwAccel)
-  const input = ['-i', inputPath]
-  const mapping = ['-map', '0:v:0', '-map', '0:a:0']
+  const input = inputUrl
+    ? [
+        '-headers',
+        `X-Mirakurun-Priority: ${mirakurunPriority}\r\n`,
+        '-user_agent',
+        'KotoTV',
+        '-rw_timeout',
+        '15000000',
+        '-probesize',
+        '1500000',
+        '-analyzeduration',
+        '1500000',
+        '-fflags',
+        '+discardcorrupt',
+        '-i',
+        inputUrl
+      ]
+    : ['-i', 'pipe:0']
 
-  const gop = preset.fps * segmentSeconds
-  const scaleFlags = [
-    '-s',
-    `${preset.width}x${preset.height}`,
+  const mapping = ['-map', '0:v:0', '-map', '0:a:0?']
+  const sizeFlag = hwAccel !== 'vaapi' ? ['-s', `${preset.width}x${preset.height}`] : []
+  const timingFlags = [
+    ...sizeFlag,
     '-r',
     String(preset.fps),
     '-g',
@@ -304,9 +301,179 @@ export function buildRecordingHlsArgs(opts: RecordingHlsArgsOptions): string[] {
     '0'
   ]
 
-  // VBR is a safe default for VOD; no CQP/CBR variants needed here
-  const videoFlags = buildVideoFlags(hwAccel, codec, videoBitrate, 'vbr', 23, true)
-  const audioFlags = ['-c:a', 'aac', '-b:a', `${audioBitrate}k`]
+  const videoFlags = buildVideoFlags({
+    hwAccel,
+    codec,
+    videoBitrate,
+    rateControl: 'vbr',
+    qpValue: 23,
+    keep: true,
+    targetDims: { width: preset.width, height: preset.height },
+    gop,
+    deinterlace: true,
+    zeroBFrames: true
+  })
+
+  const audioFlags = ['-c:a', 'aac', '-ac', '2', '-b:a', `${audioBitrate}k`, '-af', 'aresample=async=1:first_pts=0']
+  const fmp4Flags = [
+    '-muxdelay',
+    '0',
+    '-flush_packets',
+    '1',
+    '-f',
+    'mp4',
+    '-movflags',
+    'frag_keyframe+empty_moov+default_base_moof',
+    '-frag_duration',
+    '333333',
+    'pipe:1'
+  ]
+
+  return ['-y', ...hwPreInput, ...input, ...mapping, ...timingFlags, ...videoFlags, ...audioFlags, ...fmp4Flags]
+}
+
+/**
+ * Build FFmpeg args for KonomiTV-style direct MPEG-TS streaming over HTTP (mpegts.js).
+ * Uses 1s GOP, zero B-frames, and immediate packet flushing for sub-1.5s latency.
+ */
+export function buildMpegtsArgs(opts: DirectStreamArgsOptions): string[] {
+  const { hwAccel, codec, quality, inputUrl, mirakurunPriority = 0, audioBitrate = 128 } = opts
+  const preset = QUALITY_PRESETS[quality]
+  const videoBitrate = opts.videoBitrate ?? preset.bitrate
+  const gop = preset.fps // 1s keyframe interval for fast join & chasing
+
+  const hwPreInput = buildHwPreInput(hwAccel)
+  const input = inputUrl
+    ? [
+        '-headers',
+        `X-Mirakurun-Priority: ${mirakurunPriority}\r\n`,
+        '-user_agent',
+        'KotoTV',
+        '-rw_timeout',
+        '15000000',
+        '-probesize',
+        '1500000',
+        '-analyzeduration',
+        '1500000',
+        '-fflags',
+        '+discardcorrupt',
+        '-i',
+        inputUrl
+      ]
+    : ['-i', 'pipe:0']
+
+  const mapping = ['-map', '0:v:0', '-map', '0:a:0?']
+  const sizeFlag = hwAccel !== 'vaapi' ? ['-s', `${preset.width}x${preset.height}`] : []
+  const timingFlags = [
+    ...sizeFlag,
+    '-r',
+    String(preset.fps),
+    '-g',
+    String(gop),
+    '-keyint_min',
+    String(gop),
+    '-sc_threshold',
+    '0'
+  ]
+
+  const videoFlags = buildVideoFlags({
+    hwAccel,
+    codec,
+    videoBitrate,
+    rateControl: 'vbr',
+    qpValue: 23,
+    keep: true,
+    targetDims: { width: preset.width, height: preset.height },
+    gop,
+    deinterlace: true,
+    zeroBFrames: true
+  })
+
+  const audioFlags = ['-c:a', 'aac', '-ac', '2', '-b:a', `${audioBitrate}k`, '-af', 'aresample=async=1:first_pts=0']
+  const tsFlags = [
+    '-muxdelay',
+    '0',
+    '-flush_packets',
+    '1',
+    '-f',
+    'mpegts',
+    '-mpegts_flags',
+    '+resend_headers',
+    'pipe:1'
+  ]
+
+  return ['-y', ...hwPreInput, ...input, ...mapping, ...timingFlags, ...videoFlags, ...audioFlags, ...tsFlags]
+}
+
+export type RecordingHlsArgsOptions = {
+  /** Absolute path to the recorded TS/MP4 file used as input. */
+  inputPath: string
+  /** Absolute path to the persistent VOD HLS cache directory. */
+  outputDir: string
+  codec: Codec
+  quality: Quality
+  hwAccel: HwAccel
+  videoBitrate?: number
+  audioBitrate?: number
+  /** Length of each HLS segment in seconds. Default: 4. */
+  segmentSeconds?: number
+}
+
+/**
+ * Build FFmpeg args for transcoding a recording file to persistent VOD HLS.
+ * Uses `-hls_playlist_type event` so playback starts immediately while transcoding
+ * and FFmpeg appends `#EXT-X-ENDLIST` upon completion.
+ */
+export function buildRecordingHlsArgs(opts: RecordingHlsArgsOptions): string[] {
+  const { inputPath, outputDir, codec, quality, hwAccel, audioBitrate = 128, segmentSeconds = 4 } = opts
+
+  const preset = QUALITY_PRESETS[quality]
+  const videoBitrate = opts.videoBitrate ?? preset.bitrate
+  const gop = preset.fps * segmentSeconds
+
+  const overwrite = ['-y']
+  const hwPreInput = buildHwPreInput(hwAccel)
+  const input = ['-fflags', '+discardcorrupt', '-i', inputPath]
+  const mapping = ['-map', '0:v:0', '-map', '0:a:0?']
+
+  const sizeFlag = hwAccel !== 'vaapi' ? ['-s', `${preset.width}x${preset.height}`] : []
+  const timingFlags = [
+    ...sizeFlag,
+    '-r',
+    String(preset.fps),
+    '-g',
+    String(gop),
+    '-keyint_min',
+    String(gop),
+    '-sc_threshold',
+    '0'
+  ]
+
+  const videoFlags = buildVideoFlags({
+    hwAccel,
+    codec,
+    videoBitrate,
+    rateControl: 'vbr',
+    qpValue: 23,
+    keep: true,
+    targetDims: { width: preset.width, height: preset.height },
+    gop,
+    deinterlace: true
+  })
+
+  const audioFlags = ['-c:a', 'aac', '-ac', '2', '-b:a', `${audioBitrate}k`]
+
+  const hlsSegmentFlags =
+    codec === 'hevc'
+      ? [
+          '-hls_segment_type',
+          'fmp4',
+          '-hls_fmp4_init_filename',
+          'init.mp4',
+          '-hls_segment_filename',
+          `${outputDir}/%06d.m4s`
+        ]
+      : ['-hls_segment_filename', `${outputDir}/%06d.ts`]
 
   const hlsFlags = [
     '-f',
@@ -316,15 +483,14 @@ export function buildRecordingHlsArgs(opts: RecordingHlsArgsOptions): string[] {
     '-hls_list_size',
     '0',
     '-hls_playlist_type',
-    'vod',
+    'event',
     '-hls_flags',
-    'independent_segments',
-    '-hls_segment_filename',
-    `${outputDir}/%04d.ts`,
+    'independent_segments+temp_file',
+    ...hlsSegmentFlags,
     `${outputDir}/playlist.m3u8`
   ]
 
-  return [...overwrite, ...hwPreInput, ...input, ...mapping, ...scaleFlags, ...videoFlags, ...audioFlags, ...hlsFlags]
+  return [...overwrite, ...hwPreInput, ...input, ...mapping, ...timingFlags, ...videoFlags, ...audioFlags, ...hlsFlags]
 }
 
 export type BenchmarkArgsOptions = {
@@ -341,40 +507,32 @@ export type BenchmarkArgsOptions = {
 
 /**
  * Build the FFmpeg argument array for an encode-profile benchmark run.
- *
- * Uses a synthetic testsrc2 input (no Mirakc stream needed).
- * Output is discarded (-f null -) so no filesystem writes occur.
- * Audio is suppressed (-an) since we only benchmark the video encoder.
- *
- * Shares buildHwPreInput and buildVideoFlags with the recording path so
- * rate-control and scale flags are guaranteed identical — drift is impossible
- * by construction.
+ * Places hardware device initialization BEFORE `-f lavfi -i testsrc2=...`
+ * (never emits `-hwaccel` after `-i`).
  */
 export function buildBenchmarkArgs(opts: BenchmarkArgsOptions): string[] {
   const { hwAccel, codec, rateControl, bitrateKbps, qpValue, durationSec = 5 } = opts
 
-  // Benchmark ALWAYS encodes at 1920x1080@30 regardless of the profile's
-  // target resolution. Scaling down to 720p/480p hides the encoder workload
-  // the question we actually want answered is "can this hardware do 1080p
-  // realtime?". The profile's target resolution is still captured in the
-  // BenchmarkLog row for display in the history table.
-  // See: docs/plans/encode-profile-resolution-and-benchmark.md Decisions #3
-  const input = ['-y', '-f', 'lavfi', '-i', `testsrc2=duration=${durationSec}:size=1920x1080:rate=30`]
+  const hwInit = buildBenchmarkHwPreInput(hwAccel)
+  const input = ['-y', ...hwInit, '-f', 'lavfi', '-i', `testsrc2=duration=${durationSec}:size=1920x1080:rate=30`]
 
-  const hwPreInput = buildHwPreInput(hwAccel)
+  const videoFlags = buildVideoFlags({
+    hwAccel,
+    codec,
+    videoBitrate: bitrateKbps,
+    rateControl,
+    qpValue,
+    keep: true,
+    targetDims: RESOLUTION_DIMENSIONS.hd1080,
+    gop: 60,
+    deinterlace: false
+  })
 
-  // Force keepOriginalResolution=true so no scale filter is inserted; the
-  // encoder processes the full 1080p source.
-  const videoFlags = buildVideoFlags(hwAccel, codec, bitrateKbps, rateControl, qpValue, true, 'hd1080')
-
-  const noAudio = ['-an']
-  const nullOutput = ['-f', 'null', '-']
-
-  return [...input, ...hwPreInput, ...videoFlags, ...noAudio, ...nullOutput]
+  return [...input, ...videoFlags, '-an', '-f', 'null', '-']
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers — not exported; tuning must go through FfmpegArgsOptions
+// Internal helpers
 // ---------------------------------------------------------------------------
 
 function buildHwPreInput(hwAccel: HwAccel): string[] {
@@ -384,101 +542,134 @@ function buildHwPreInput(hwAccel: HwAccel): string[] {
     case 'qsv':
       return ['-hwaccel', 'qsv']
     case 'vaapi':
-      // vaapi_device must be set before the input; path is auto-resolved
       return ['-vaapi_device', resolveVaapiDevice()]
     default:
       return []
   }
 }
 
-/**
- * Build video codec flags for the given (hwAccel, codec) matrix cell.
- *
- * LIVE-PATH GUARD: keepOriginalResolution and resolution are recording-only.
- * Live callers (streamManager.acquireLive / transcoder.ts) must not pass them.
- *
- * Matrix:
- *   codec | none        | nvenc        | qsv        | vaapi
- *   avc   | libx264     | h264_nvenc   | h264_qsv   | h264_vaapi
- *   hevc  | libx265     | hevc_nvenc   | hevc_qsv   | hevc_vaapi
- *
- * HEVC cells always append -tag:v hvc1 for iOS Safari / hls.js compatibility.
- * VAAPI always prepends -vf format=nv12,hwupload before -c:v (ONE -vf flag;
- * FFmpeg keeps only the last -vf, so the scale filter must be concatenated
- * into the same chain rather than added as a second -vf).
- */
-function buildVideoFlags(
-  hwAccel: HwAccel,
-  codec: Codec,
-  videoBitrate: number,
-  rateControl: RateControl = 'vbr',
-  qpValue = 23,
-  keep = true,
-  resolution?: Resolution
-): string[] {
+function buildBenchmarkHwPreInput(hwAccel: HwAccel): string[] {
+  switch (hwAccel) {
+    case 'vaapi':
+      return ['-vaapi_device', resolveVaapiDevice()]
+    case 'qsv':
+      return ['-init_hw_device', 'qsv=hw', '-filter_hw_device', 'hw']
+    default:
+      // Synthetic lavfi source generates software frames; nvenc and cpu need no -hwaccel decoder flag.
+      return []
+  }
+}
+
+function buildVideoFlags(params: {
+  hwAccel: HwAccel
+  codec: Codec
+  videoBitrate: number
+  rateControl: RateControl
+  qpValue: number
+  keep: boolean
+  targetDims: { width: number; height: number }
+  gop: number
+  deinterlace: boolean
+  zeroBFrames?: boolean
+}): string[] {
+  const {
+    hwAccel,
+    codec,
+    videoBitrate,
+    rateControl,
+    qpValue,
+    keep,
+    targetDims,
+    gop,
+    deinterlace,
+    zeroBFrames = false
+  } = params
   const hevcTag = codec === 'hevc' ? ['-tag:v', 'hvc1'] : []
   const rcFlags = buildRateControlFlags(hwAccel, rateControl, videoBitrate, qpValue)
-
-  const dims = resolution ? RESOLUTION_DIMENSIONS[resolution] : RESOLUTION_DIMENSIONS.hd720
+  const bfFlags = zeroBFrames ? ['-bf', '0'] : []
 
   switch (hwAccel) {
     case 'nvenc': {
       const encoder = codec === 'hevc' ? 'hevc_nvenc' : 'h264_nvenc'
-      const scaleFilter = keep ? [] : ['-vf', `scale_cuda=${dims.width}:${dims.height}`]
-      return [...scaleFilter, '-c:v', encoder, '-preset', 'p4', ...hevcTag, ...rcFlags]
+      const filters: string[] = []
+      if (deinterlace) filters.push('yadif=0:-1:0')
+      if (!keep) filters.push(`scale_cuda=${targetDims.width}:${targetDims.height}`)
+      const vf = filters.length > 0 ? ['-vf', filters.join(',')] : []
+      return [
+        ...vf,
+        '-c:v',
+        encoder,
+        '-preset',
+        'p4',
+        '-forced-idr',
+        '1',
+        '-no-scenecut',
+        '1',
+        ...bfFlags,
+        ...hevcTag,
+        ...rcFlags
+      ]
     }
     case 'qsv': {
       const encoder = codec === 'hevc' ? 'hevc_qsv' : 'h264_qsv'
-      const scaleFilter = keep ? [] : ['-vf', `scale_qsv=w=${dims.width}:h=${dims.height}`]
-      return [...scaleFilter, '-c:v', encoder, '-preset', 'veryfast', ...hevcTag, ...rcFlags]
+      const filters: string[] = []
+      if (deinterlace) filters.push('yadif=0:-1:0')
+      if (!keep) filters.push(`scale_qsv=w=${targetDims.width}:h=${targetDims.height}`)
+      const vf = filters.length > 0 ? ['-vf', filters.join(',')] : []
+      return [...vf, '-c:v', encoder, '-preset', 'veryfast', ...bfFlags, ...hevcTag, ...rcFlags]
     }
     case 'vaapi': {
       const encoder = codec === 'hevc' ? 'hevc_vaapi' : 'h264_vaapi'
-      // VAAPI: must be a single -vf chain. Adding a second -vf silently drops
-      // the hwupload step, breaking the upload path entirely.
-      const vfValue = keep
-        ? 'format=nv12,hwupload'
-        : `format=nv12,hwupload,scale_vaapi=w=${dims.width}:h=${dims.height}`
-      return ['-vf', vfValue, '-c:v', encoder, ...hevcTag, ...rcFlags]
+      // Single -vf chain: optional software deinterlace -> nv12 -> hwupload -> scale_vaapi.
+      const chain: string[] = []
+      if (deinterlace) chain.push('yadif=0:-1:0')
+      chain.push('format=nv12', 'hwupload')
+      chain.push(`scale_vaapi=w=${targetDims.width}:h=${targetDims.height}`)
+      return ['-vf', chain.join(','), '-c:v', encoder, ...bfFlags, ...hevcTag, ...rcFlags]
     }
     default: {
-      // Software fallback. `veryfast` keeps realtime on 720p AVC on any
-      // modern CPU; HEVC stays veryfast too — if CPU can't keep up, prefer
-      // HW accel (nvenc / qsv / vaapi) over a worse preset.
-      const scaleFilter = keep ? [] : ['-vf', `scale=${dims.width}:${dims.height}:flags=bicubic`]
+      const filters: string[] = []
+      if (deinterlace) filters.push('yadif=0:-1:0')
+      if (!keep) filters.push(`scale=${targetDims.width}:${targetDims.height}:flags=bicubic`)
+      const vf = filters.length > 0 ? ['-vf', filters.join(',')] : []
       if (codec === 'hevc') {
+        const x265Params = zeroBFrames
+          ? `keyint=${gop}:min-keyint=${gop}:scenecut=0:bframes=0`
+          : `keyint=${gop}:min-keyint=${gop}:scenecut=0`
         return [
-          ...scaleFilter,
+          ...vf,
+          '-pix_fmt',
+          'yuv420p',
           '-c:v',
           'libx265',
           '-preset',
           'veryfast',
           '-tune',
           'zerolatency',
+          '-x265-params',
+          x265Params,
           '-tag:v',
           'hvc1',
           ...rcFlags
         ]
       }
-      return [...scaleFilter, '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', ...rcFlags]
+      return [
+        ...vf,
+        '-pix_fmt',
+        'yuv420p',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-tune',
+        'zerolatency',
+        ...bfFlags,
+        ...rcFlags
+      ]
     }
   }
 }
 
-/**
- * Translate (rateControl, bitrateKbps, qpValue) into concrete FFmpeg flags.
- *
- * Rate-control flag matrix (N = bitrateKbps, Q = qpValue):
- *
- *   rateControl | all hwAccels
- *   vbr         | -b:v Nk -maxrate:v (1.5N)k -bufsize (2N)k
- *   cbr         | -b:v Nk -minrate:v Nk -maxrate:v Nk -bufsize (2N)k
- *   cqp (cpu/vaapi)  | -qp Q
- *   cqp (nvenc)      | -cq Q
- *   cqp (qsv)        | -global_quality Q
- *
- * For cqp, no -b:v is emitted; bitrate and quantizer flags are mutually exclusive.
- */
 function buildRateControlFlags(
   hwAccel: HwAccel,
   rateControl: RateControl,
@@ -498,8 +689,63 @@ function buildRateControlFlags(
         case 'qsv':
           return ['-global_quality', String(qpValue)]
         default:
-          // cpu and vaapi both use -qp
           return ['-qp', String(qpValue)]
       }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Recording thumbnail extraction (single JPEG frame)
+// ---------------------------------------------------------------------------
+
+export const THUMBNAIL_WIDTH = 640
+
+export interface ThumbnailArgsOptions {
+  inputPath: string
+  outputPath: string
+  /** Input-side seek in seconds; 0 disables `-ss`. */
+  seekSec: number
+  width?: number
+}
+
+export function buildThumbnailArgs(opts: ThumbnailArgsOptions): string[] {
+  const width = opts.width ?? THUMBNAIL_WIDTH
+  return [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-y',
+    '-fflags',
+    '+discardcorrupt',
+    '-probesize',
+    '5000000',
+    '-analyzeduration',
+    '5000000',
+    ...(opts.seekSec > 0 ? ['-ss', String(opts.seekSec)] : []),
+    '-i',
+    opts.inputPath,
+    '-map',
+    '0:v:0',
+    '-an',
+    '-sn',
+    '-dn',
+    // Deinterlace broadcast TS, then scale to display aspect (honours anamorphic SAR such
+    // as 1440x1080 @ 4:3). The height expression deliberately contains no commas so the
+    // filtergraph parser never splits it.
+    '-vf',
+    `yadif=0:-1:0,scale=${width}:trunc(ow/dar/2)*2:flags=bicubic:out_range=pc,setsar=1`,
+    '-frames:v',
+    '1',
+    '-f',
+    'image2',
+    '-update',
+    '1',
+    '-c:v',
+    'mjpeg',
+    '-strict',
+    'unofficial',
+    '-q:v',
+    '3',
+    opts.outputPath
+  ]
 }

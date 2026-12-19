@@ -1,17 +1,20 @@
 import { createFileRoute, Link } from '@tanstack/react-router'
 import { format } from 'date-fns'
-import { Activity, ChevronLeft } from 'lucide-react'
+import { Activity, ChevronLeft, Circle, Square } from 'lucide-react'
 import type * as React from 'react'
 import { useEffect, useRef, useState } from 'react'
-import { UpNextPanel } from '@/components/live/UpNextPanel'
-import { HlsPlayer } from '@/components/player/HlsPlayer'
-import { PlayerControls } from '@/components/player/PlayerControls'
+import { UpNextPanel } from '@/components/live/up-next-panel'
+import { HlsPlayer } from '@/components/player/hls-player'
+import { MpegtsPlayer } from '@/components/player/mpegts-player'
+import { PlayerControls } from '@/components/player/player-controls'
 import { StatusChip } from '@/components/shared/status-chip'
 import { Button } from '@/components/ui/button'
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
-import { useChannels } from '@/hooks/useChannels'
-import { useStream } from '@/hooks/useStream'
-import { useStreamInfo } from '@/hooks/useStreamInfo'
+import { useChannels } from '@/hooks/use-channels'
+import { type StreamModeChoice, usePlaybackPrefs } from '@/hooks/use-playback-prefs'
+import { useCreateRecording, useDeleteRecording, useRecordings } from '@/hooks/use-recordings'
+import { useStream } from '@/hooks/use-stream'
+import { useStreamInfo } from '@/hooks/use-stream-info'
 import { cn } from '@/lib/utils'
 
 export const Route = createFileRoute('/live/$channelId')({
@@ -219,12 +222,40 @@ function LogLine({ ts, level, children }: { ts: string; level: 'ok' | 'err' | 'i
 
 function LivePage() {
   const { channelId } = Route.useParams()
-  const [codec, setCodec] = useState<'avc' | 'hevc'>('avc')
-  const [quality, setQuality] = useState<'low' | 'mid' | 'high'>('mid')
-  const stream = useStream({ type: 'live', channelId, codec, quality })
+  const { prefs, update: updatePrefs } = usePlaybackPrefs()
+  const [codec, setCodec] = useState<'avc' | 'hevc'>(prefs.codec === 'hevc' ? 'hevc' : 'avc')
+  const [quality, setQuality] = useState<'low' | 'mid' | 'high'>(
+    prefs.quality === 'high' ? 'high' : prefs.quality === 'low' ? 'low' : 'mid'
+  )
+  const streamMode: StreamModeChoice = prefs.streamMode
+  const stream = useStream({ type: 'live', channelId, codec, quality, mode: streamMode })
   const videoRef = useRef<HTMLVideoElement>(null)
   const { data: channelsData } = useChannels()
+  const { data: recordingsData } = useRecordings()
+  const createRecording = useCreateRecording()
+  const deleteRecording = useDeleteRecording()
   const channel = channelsData?.channels.find((c) => c.id === channelId)
+  const currentProgram = channel?.currentProgram ?? null
+  const activeSchedule = currentProgram
+    ? recordingsData?.schedules.find(
+        (s) => s.programId === currentProgram.id && (s.status === 'recording' || s.status === 'pending')
+      )
+    : undefined
+
+  const handleToggleLiveRecord = () => {
+    if (!currentProgram) return
+    if (activeSchedule) {
+      deleteRecording.mutate(activeSchedule.id)
+      return
+    }
+    createRecording.mutate({
+      channelId,
+      programId: currentProgram.id,
+      title: currentProgram.title,
+      startAt: currentProgram.startAt,
+      endAt: currentProgram.endAt
+    })
+  }
 
   const typeLabel = channel ? (TYPE_LABEL[channel.type] ?? channel.type) : null
 
@@ -259,6 +290,28 @@ function LivePage() {
             <span className='ml-1 text-[0.75rem] font-normal text-muted-foreground'>{channel.channelNumber}</span>
           )}
         </span>
+
+        {currentProgram && (
+          <Button
+            variant={activeSchedule ? 'destructive' : 'outline'}
+            size='sm'
+            className='h-7 gap-1.5 px-2.5 text-[0.75rem]'
+            disabled={createRecording.isPending || deleteRecording.isPending}
+            onClick={handleToggleLiveRecord}
+          >
+            {activeSchedule ? (
+              <>
+                <Square className='size-3 fill-current' />
+                録画停止
+              </>
+            ) : (
+              <>
+                <Circle className='size-3 fill-red-500 text-red-500' />
+                今から録画
+              </>
+            )}
+          </Button>
+        )}
 
         {/* Diagnostic panel toggle — hidden by default; power users open it on demand */}
         <Sheet>
@@ -328,14 +381,29 @@ function LivePage() {
                   <span className='sr-only'>ストリーム準備中</span>
                 </div>
                 <StatusChip variant='info' size='sm'>
-                  INIT — HLS セグメントを生成中
+                  INIT —{' '}
+                  {streamMode === 'mpegts'
+                    ? 'MPEG-TS ストリームを準備中'
+                    : streamMode === 'll-hls'
+                      ? 'LL-HLS パートを生成中'
+                      : 'HLS セグメントを生成中'}
                 </StatusChip>
               </div>
+            ) : stream.mode === 'mpegts' ? (
+              <MpegtsPlayer
+                key={stream.sessionId}
+                ref={videoRef}
+                streamUrl={stream.playlistUrl ?? ''}
+                ariaLabel={`${channel?.name ?? channelId} ライブ映像`}
+                className='h-full w-full'
+                onError={(err) => console.error('[MpegtsPlayer]', err)}
+              />
             ) : (
               <HlsPlayer
                 key={stream.sessionId}
                 ref={videoRef}
                 playlistUrl={stream.playlistUrl ?? ''}
+                streamMode={stream.mode ?? 'hls'}
                 ariaLabel={`${channel?.name ?? channelId} ライブ映像`}
                 className='h-full w-full'
                 onError={(err) => console.error('[HlsPlayer]', err)}
@@ -351,6 +419,8 @@ function LivePage() {
             onCodecChange={setCodec}
             quality={quality}
             onQualityChange={setQuality}
+            streamMode={streamMode}
+            onStreamModeChange={(m) => updatePrefs({ streamMode: m, lowLatency: m !== 'hls' })}
           />
         </div>
 

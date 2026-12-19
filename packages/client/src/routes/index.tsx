@@ -1,8 +1,8 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { useState } from 'react'
-import { ChannelList } from '@/components/channel/ChannelList'
+import { ChannelList } from '@/components/channel/channel-list'
 import { SegmentedFilter } from '@/components/shared/segmented-filter'
-import { PageHeader } from '@/components/shell/PageHeader'
+import { PageHeader } from '@/components/shell/page-header'
 import { CHANNEL_TYPE_TABS, type ChannelType } from '@/lib/channel-type'
 
 export const Route = createFileRoute('/')({

@@ -3,8 +3,13 @@
 // DB persistence tests use the real Prisma client (same pattern as recording-rules.test.ts).
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { prisma } from '../lib/prisma'
-import { benchmarkProfile, isBenchmarkBusy, MIN_REALTIME_FPS, REASON_MAX_CHARS } from './encode-benchmark'
+import { prisma } from '@server/lib/prisma'
+import {
+  benchmarkProfile,
+  isBenchmarkBusy,
+  MIN_REALTIME_FPS,
+  REASON_MAX_CHARS
+} from '@server/services/encode-benchmark'
 
 // ---------------------------------------------------------------------------
 // Helpers

@@ -4,7 +4,11 @@
   "compilerOptions": {
     "outDir": "./dist",
     "rootDir": "./src",
-    "types": ["bun-types"]
+    "baseUrl": ".",
+    "paths": {
+      "@server/*": ["src/*"]
+    },
+    "types": ["bun"]
   },
   "include": ["src"]
 }

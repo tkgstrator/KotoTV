@@ -1,87 +1,204 @@
-// Recording manager: schedule-based recording lifecycle.
-// Loads pending RecordingSchedules from DB, fires at startAt, records via
-// FFmpeg stream-copy, finalises the Recording row on completion.
+// Recording manager: schedule-based raw MPEG-TS recording lifecycle.
+// Streams directly from mirakc (X-Mirakurun-Priority: 10) into .tmp.ts -> .ts
+// with zero FFmpeg overhead, crash recovery, reconnect retries, and 24h timer window.
 
-import { rename, stat } from 'node:fs/promises'
+import { mkdir, readdir, realpath, rename, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { env } from '../lib/config'
-import { buildRecordArgs } from '../lib/ffmpeg'
-import { logger } from '../lib/logger'
-import { prisma } from '../lib/prisma'
-import { emitRecordingEvent } from '../routes/recordings'
-import { mirakcClient } from './mirakc-client'
-
-// RECORDINGS_DIR is env.RECORDINGS_DIR (added to config.ts by backend agent).
-// Fall back to a hardcoded default if the field is somehow absent at runtime.
-const RECORDINGS_DIR: string = ((env as Record<string, unknown>).RECORDINGS_DIR as string) ?? './data/recordings'
+import { env } from '@server/lib/config'
+import { logger } from '@server/lib/logger'
+import { prisma } from '@server/lib/prisma'
+import { emitRecordingEvent } from '@server/routes/recordings'
+import { mirakcClient } from '@server/services/mirakc-client'
+import {
+  ensureRecordingThumbnail,
+  isActiveTempFile,
+  markThumbnailServiceStopping,
+  startThumbnailBackfill,
+  stopThumbnailService
+} from '@server/services/recording-thumbnail'
 
 const DB_POLL_INTERVAL_MS = 30_000
+/** Periodic retry sweep so recordings whose post-recording extraction failed recover after cooldown. */
+const THUMBNAIL_BACKFILL_INTERVAL_MS = 30 * 60 * 1000
+/** Only arm setTimeout for schedules within the next 24h (avoids 24.8-day 32-bit overflow). */
+const SCHEDULE_HORIZON_MS = 24 * 60 * 60 * 1000
+/** Minimum remaining duration to start a catch-up recording after restart/delay. */
+const MIN_CATCHUP_REMAINING_MS = 60_000
+const MAX_RECONNECT_RETRIES = 5
+const RECORDING_PRIORITY = 10
 
 const rmgrLogger = logger.child({ module: 'recording-manager' })
 
 // ---------------------------------------------------------------------------
-// In-flight recording state
+// Types & in-memory state
 // ---------------------------------------------------------------------------
+
+type SchedulableRecord = {
+  id: string
+  channelId: string
+  title: string
+  startAt: Date
+  endAt: Date
+  encodeProfileId: string | null
+}
 
 type ActiveRecording = {
   scheduleId: string
   recordingId: string
-  /** FFmpeg process */
-  proc: ReturnType<typeof Bun.spawn>
-  /** Timer that sends SIGTERM at endAt */
+  abortController: AbortController
   endTimer: ReturnType<typeof setTimeout>
-  /** Absolute path of the .tmp.mp4 being written */
   tmpPath: string
-  /** Absolute path of the final .mp4 after rename */
   finalPath: string
   startedAt: Date
+  /** Resolves when the download loop exits. */
+  streamDone: Promise<void>
+  /** Ensures finalisation executes at most once. */
+  finalisePromise: Promise<void> | null
+  interruptedReason: string | null
+  bytesWritten: number
 }
 
-const activeRecordings = new Map<string, ActiveRecording>() // scheduleId → state
-
-// ---------------------------------------------------------------------------
-// Scheduler state
-// ---------------------------------------------------------------------------
-
-/** scheduleId → pending start timer */
-const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>()
-/** IDs of schedules that have already been registered (to avoid double-fire on poll). */
-const registeredIds = new Set<string>()
+const activeRecordings = new Map<string, ActiveRecording>()
+const pendingTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; startAtMs: number; endAtMs: number }>()
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let backfillTimer: ReturnType<typeof setInterval> | null = null
+let managerStopped = false
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
 export function startRecordingManager(): void {
+  managerStopped = false
   rmgrLogger.info('recording manager starting')
-  void loadAndScheduleAll()
+
+  void (async () => {
+    await recoverCrashedRecordings()
+    await loadAndScheduleAll()
+    // Strictly after the .tmp.jpg sweep in recoverCrashedRecordings so the two never race.
+    if (!managerStopped) {
+      void startThumbnailBackfill()
+      backfillTimer = setInterval(() => {
+        if (!managerStopped) {
+          void startThumbnailBackfill()
+        }
+      }, THUMBNAIL_BACKFILL_INTERVAL_MS)
+      backfillTimer.unref?.()
+    }
+  })()
 
   pollTimer = setInterval(() => {
-    void loadAndScheduleAll()
+    if (!managerStopped) {
+      void loadAndScheduleAll()
+    }
   }, DB_POLL_INTERVAL_MS)
-  // Don't keep the event loop alive for the poll timer alone
   pollTimer.unref?.()
 }
 
 export async function stopRecordingManager(): Promise<void> {
+  managerStopped = true
+  // First: block new FFmpeg thumbnail spawns while active recordings finalise below.
+  markThumbnailServiceStopping()
   if (pollTimer !== null) {
     clearInterval(pollTimer)
     pollTimer = null
   }
+  if (backfillTimer !== null) {
+    clearInterval(backfillTimer)
+    backfillTimer = null
+  }
 
-  // Cancel all pending start timers
-  for (const [id, timer] of pendingTimers) {
-    clearTimeout(timer)
+  for (const [id, entry] of pendingTimers) {
+    clearTimeout(entry.timer)
     pendingTimers.delete(id)
   }
 
-  // SIGTERM all active recordings and wait for them to finish
   const stops = [...activeRecordings.values()].map((rec) => stopRecording(rec, 'server_shutdown'))
   await Promise.allSettled(stops)
+  await stopThumbnailService()
 
   rmgrLogger.info('recording manager stopped')
+}
+
+/** Cancel a pending schedule timer immediately (called on schedule cancel / rule delete). */
+export function cancelScheduleTimer(scheduleId: string): void {
+  const existing = pendingTimers.get(scheduleId)
+  if (existing) {
+    clearTimeout(existing.timer)
+    pendingTimers.delete(scheduleId)
+  }
+}
+
+/** Re-arm a pending schedule timer after an EPG shift or newly created manual schedule. */
+export function resyncScheduleTimer(schedule: SchedulableRecord): void {
+  cancelScheduleTimer(schedule.id)
+  if (managerStopped || activeRecordings.has(schedule.id)) return
+  armScheduleIfDueSoon(schedule, Date.now())
+}
+
+/** Stop an in-progress recording cleanly and save the recorded portion as completed. */
+export async function stopActiveRecording(scheduleId: string): Promise<boolean> {
+  const active = activeRecordings.get(scheduleId)
+  if (!active) return false
+  await stopRecording(active, 'user_stopped')
+  return true
+}
+
+// ---------------------------------------------------------------------------
+// Startup crash recovery
+// ---------------------------------------------------------------------------
+
+async function recoverCrashedRecordings(): Promise<void> {
+  try {
+    const stuckSchedules = await prisma.recordingSchedule.findMany({
+      where: { status: 'recording' },
+      select: { id: true }
+    })
+    const stuckRecordings = await prisma.recording.findMany({
+      where: { status: 'recording' },
+      select: { id: true, scheduleId: true }
+    })
+
+    if (stuckSchedules.length > 0 || stuckRecordings.length > 0) {
+      await prisma.$transaction([
+        prisma.recordingSchedule.updateMany({
+          where: { status: 'recording' },
+          data: { status: 'failed', failureReason: 'server_restart' }
+        }),
+        prisma.recording.updateMany({
+          where: { status: 'recording' },
+          data: { status: 'failed', endedAt: new Date() }
+        })
+      ])
+      rmgrLogger.warn(
+        { stuckSchedules: stuckSchedules.length, stuckRecordings: stuckRecordings.length },
+        'recovered stuck recording rows after restart'
+      )
+    }
+  } catch (err) {
+    rmgrLogger.warn({ err }, 'failed to recover stuck recording rows on startup')
+  }
+
+  // Clean leftover temporary files from crashed recordings / thumbnail extraction
+  try {
+    const [entries, realDir] = await Promise.all([
+      readdir(env.RECORDINGS_DIR),
+      realpath(env.RECORDINGS_DIR).catch(() => env.RECORDINGS_DIR)
+    ])
+    for (const name of entries) {
+      if (name.endsWith('.tmp.ts') || name.endsWith('.tmp.mp4') || name.endsWith('.tmp.jpg')) {
+        const fullPath = path.join(env.RECORDINGS_DIR, name)
+        if (name.endsWith('.tmp.jpg') && (isActiveTempFile(fullPath) || isActiveTempFile(path.join(realDir, name)))) {
+          continue
+        }
+        await rm(fullPath, { force: true }).catch(() => {})
+        rmgrLogger.info({ name }, 'removed leftover temporary recording file')
+      }
+    }
+  } catch {
+    // RECORDINGS_DIR may not exist yet
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -89,18 +206,16 @@ export async function stopRecordingManager(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function loadAndScheduleAll(): Promise<void> {
-  let schedules: Array<{
-    id: string
-    channelId: string
-    title: string
-    startAt: Date
-    endAt: Date
-    encodeProfileId: string | null
-  }>
+  let schedules: SchedulableRecord[]
+  const now = Date.now()
+  const horizon = new Date(now + SCHEDULE_HORIZON_MS)
 
   try {
     schedules = await prisma.recordingSchedule.findMany({
-      where: { status: 'pending' },
+      where: {
+        status: 'pending',
+        startAt: { lte: horizon }
+      },
       select: { id: true, channelId: true, title: true, startAt: true, endAt: true, encodeProfileId: true }
     })
   } catch (err) {
@@ -108,107 +223,130 @@ async function loadAndScheduleAll(): Promise<void> {
     return
   }
 
-  const now = Date.now()
+  // Prune timers for schedules that were deleted or changed out of pending
+  const liveIds = new Set(schedules.map((s) => s.id))
+  for (const [id, entry] of pendingTimers) {
+    if (!liveIds.has(id)) {
+      clearTimeout(entry.timer)
+      pendingTimers.delete(id)
+    }
+  }
 
   for (const schedule of schedules) {
-    if (registeredIds.has(schedule.id)) continue
+    if (activeRecordings.has(schedule.id)) continue
 
-    const delayMs = schedule.startAt.getTime() - now
-
-    if (delayMs < 0) {
-      // Past-due: mark as failed
-      rmgrLogger.warn({ scheduleId: schedule.id, title: schedule.title }, 'schedule missed start — marking failed')
-      registeredIds.add(schedule.id)
-      void markScheduleFailed(schedule.id, 'missed_start')
-      continue
+    const existing = pendingTimers.get(schedule.id)
+    if (existing) {
+      // Re-arm if EPG shift changed startAt or endAt
+      if (existing.startAtMs === schedule.startAt.getTime() && existing.endAtMs === schedule.endAt.getTime()) {
+        continue
+      }
+      clearTimeout(existing.timer)
+      pendingTimers.delete(schedule.id)
     }
 
-    registeredIds.add(schedule.id)
-    rmgrLogger.info(
-      { scheduleId: schedule.id, title: schedule.title, startAt: schedule.startAt, delayMs },
-      'registering recording schedule'
-    )
-
-    const timer = setTimeout(() => {
-      pendingTimers.delete(schedule.id)
-      void fireRecording(schedule)
-    }, delayMs)
-
-    // Don't keep the event loop alive for distant timers
-    timer.unref?.()
-    pendingTimers.set(schedule.id, timer)
+    armScheduleIfDueSoon(schedule, now)
   }
 }
 
+function armScheduleIfDueSoon(schedule: SchedulableRecord, now: number): void {
+  const startMs = schedule.startAt.getTime()
+  const endMs = schedule.endAt.getTime()
+  const delayMs = startMs - now
+
+  if (delayMs > SCHEDULE_HORIZON_MS) return
+
+  if (delayMs < 0) {
+    const remainingMs = endMs - now
+    if (remainingMs >= MIN_CATCHUP_REMAINING_MS) {
+      rmgrLogger.info(
+        { scheduleId: schedule.id, title: schedule.title, remainingSec: Math.round(remainingMs / 1000) },
+        'starting catch-up recording for in-progress schedule'
+      )
+      void fireRecording(schedule)
+    } else {
+      rmgrLogger.warn({ scheduleId: schedule.id, title: schedule.title }, 'schedule missed start — marking failed')
+      void markScheduleFailed(schedule.id, 'missed_start')
+    }
+    return
+  }
+
+  rmgrLogger.info(
+    { scheduleId: schedule.id, title: schedule.title, startAt: schedule.startAt, delayMs },
+    'registering recording schedule'
+  )
+
+  const timer = setTimeout(() => {
+    pendingTimers.delete(schedule.id)
+    void fireRecording(schedule)
+  }, delayMs)
+  timer.unref?.()
+
+  pendingTimers.set(schedule.id, { timer, startAtMs: startMs, endAtMs: endMs })
+}
+
 // ---------------------------------------------------------------------------
-// Recording lifecycle
+// Recording lifecycle (pure Bun fetch -> raw MPEG-TS .ts, zero FFmpeg)
 // ---------------------------------------------------------------------------
 
-async function fireRecording(schedule: {
-  id: string
-  channelId: string
-  title: string
-  startAt: Date
-  endAt: Date
-}): Promise<void> {
+function buildSafeFilename(startedAt: Date, scheduleId: string, title: string): string {
+  const timestamp = startedAt.toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  const shortId = scheduleId.slice(0, 8)
+  const cleaned = title
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: strip ASCII control characters for safe filenames
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/[/\\:*?"<>|]/g, '_')
+    .trim()
+  const prefix = `${timestamp}_${shortId}_`
+  const maxTitleBytes = 160
+
+  let truncated = ''
+  let bytes = 0
+  for (const ch of cleaned || 'recording') {
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (bytes + chBytes > maxTitleBytes) break
+    truncated += ch
+    bytes += chBytes
+  }
+  return `${prefix}${truncated}`
+}
+
+async function fireRecording(schedule: SchedulableRecord): Promise<void> {
   const { id: scheduleId, channelId, title, endAt } = schedule
 
-  rmgrLogger.info({ scheduleId, channelId, title }, 'recording starting')
+  if (activeRecordings.has(scheduleId) || managerStopped) return
 
-  // 1. Mark schedule as recording
+  // 1. Atomic CAS: only transition pending -> recording (guards against cancel/double-fire race)
   try {
-    await prisma.recordingSchedule.update({
-      where: { id: scheduleId },
+    const claimed = await prisma.recordingSchedule.updateMany({
+      where: { id: scheduleId, status: 'pending' },
       data: { status: 'recording' }
     })
+    if (claimed.count === 0) {
+      rmgrLogger.info({ scheduleId }, 'schedule no longer pending — skipping recording')
+      return
+    }
     emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: 'recording' })
   } catch (err) {
-    rmgrLogger.error({ scheduleId, err }, 'failed to update schedule status to recording')
+    rmgrLogger.error({ scheduleId, err }, 'failed to claim schedule for recording')
     return
   }
 
-  // 2. Open Mirakc live stream
-  let openResult: Awaited<ReturnType<typeof mirakcClient.openLiveStream>>
+  // 2. Ensure RECORDINGS_DIR exists
   try {
-    openResult = await mirakcClient.openLiveStream(channelId)
+    await mkdir(env.RECORDINGS_DIR, { recursive: true })
   } catch (err) {
-    rmgrLogger.error({ scheduleId, channelId, err }, 'failed to open live stream for recording')
-    await markScheduleFailed(scheduleId, 'stream_open_failed')
+    rmgrLogger.error({ scheduleId, dir: env.RECORDINGS_DIR, err }, 'failed to create RECORDINGS_DIR')
+    await markScheduleFailed(scheduleId, 'disk_error')
     return
   }
 
-  // 3. Build output paths
-  const safeTitle = title.replace(/[/\\:*?"<>|]/g, '_').slice(0, 100)
   const startedAt = new Date()
-  const timestamp = startedAt.toISOString().replace(/[:.]/g, '-').slice(0, 19)
-  const basename = `${timestamp}_${safeTitle}`
-  const tmpPath = path.join(RECORDINGS_DIR, `${basename}.tmp.mp4`)
-  const finalPath = path.join(RECORDINGS_DIR, `${basename}.mp4`)
+  const basename = buildSafeFilename(startedAt, scheduleId, title)
+  const tmpPath = path.join(env.RECORDINGS_DIR, `${basename}.tmp.ts`)
+  const finalPath = path.join(env.RECORDINGS_DIR, `${basename}.ts`)
 
-  // 4. Spawn FFmpeg
-  const args = buildRecordArgs({ outputPath: tmpPath })
-  let proc: ReturnType<typeof Bun.spawn>
-  try {
-    proc = Bun.spawn(['ffmpeg', ...args], {
-      stdin: 'pipe',
-      stdout: 'ignore',
-      stderr: 'pipe'
-    })
-  } catch (err) {
-    await openResult.cancel()
-    rmgrLogger.error({ scheduleId, err }, 'failed to spawn ffmpeg for recording')
-    await markScheduleFailed(scheduleId, 'ffmpeg_spawn_failed')
-    return
-  }
-
-  // Pipe stderr to logger — best effort, non-blocking
-  const childLogger = rmgrLogger.child({ scheduleId })
-  void drainStderr(proc.stderr as ReadableStream<Uint8Array>, childLogger)
-
-  // Pump Mirakc stream into FFmpeg stdin
-  void pumpStream(openResult.stream, proc, childLogger)
-
-  // 5. Create Recording row
+  // 3. Create Recording row
   let recordingId: string
   try {
     const row = await prisma.recording.create({
@@ -224,164 +362,222 @@ async function fireRecording(schedule: {
     emitRecordingEvent({ type: 'status-changed', recordingId, status: 'recording' })
   } catch (err) {
     rmgrLogger.error({ scheduleId, err }, 'failed to create Recording row')
-    proc.kill()
-    await openResult.cancel()
     await markScheduleFailed(scheduleId, 'db_error')
     return
   }
 
-  // 6. Schedule SIGTERM at endAt
-  const msUntilEnd = endAt.getTime() - Date.now()
-  const endTimer = setTimeout(
-    () => {
-      rmgrLogger.info({ scheduleId, recordingId }, 'endAt reached — sending SIGTERM to ffmpeg')
-      proc.kill('SIGTERM')
-    },
-    Math.max(0, msUntilEnd)
-  )
+  const abortController = new AbortController()
+  const msUntilEnd = Math.max(0, endAt.getTime() - Date.now())
+  const endTimer = setTimeout(() => {
+    rmgrLogger.info({ scheduleId, recordingId }, 'endAt reached — stopping TS stream')
+    abortController.abort(new Error('end_reached'))
+  }, msUntilEnd)
   endTimer.unref?.()
 
-  const active: ActiveRecording = { scheduleId, recordingId, proc, endTimer, tmpPath, finalPath, startedAt }
+  const active: ActiveRecording = {
+    scheduleId,
+    recordingId,
+    abortController,
+    endTimer,
+    tmpPath,
+    finalPath,
+    startedAt,
+    streamDone: Promise.resolve(),
+    finalisePromise: null,
+    interruptedReason: null,
+    bytesWritten: 0
+  }
+
   activeRecordings.set(scheduleId, active)
 
-  // 7. Wait for FFmpeg exit, then finalise
-  proc.exited
-    .then((exitCode) => {
-      rmgrLogger.info({ scheduleId, recordingId, exitCode }, 'ffmpeg recording process exited')
-      void finaliseRecording(active)
-    })
-    .catch((err) => {
-      rmgrLogger.error({ scheduleId, recordingId, err }, 'recording process exited with error')
-      void finaliseRecording(active)
-    })
+  // 4. Stream raw MPEG-TS directly from mirakc to disk with automatic retry on disconnect
+  active.streamDone = runDirectTsRecording(active, endAt).finally(() => {
+    void finaliseRecording(active)
+  })
 }
 
-async function finaliseRecording(active: ActiveRecording): Promise<void> {
-  const { scheduleId, recordingId, endTimer, tmpPath, finalPath, startedAt } = active
+async function runDirectTsRecording(active: ActiveRecording, endAt: Date): Promise<void> {
+  const { scheduleId, recordingId, tmpPath, abortController } = active
+  const schedule = await prisma.recordingSchedule.findUnique({
+    where: { id: scheduleId },
+    select: { channelId: true }
+  })
+  const channelId = schedule?.channelId
+  if (!channelId) {
+    active.interruptedReason = 'schedule_missing'
+    return
+  }
 
-  clearTimeout(endTimer)
-  activeRecordings.delete(scheduleId)
+  const writer = Bun.file(tmpPath).writer()
+  let attempt = 0
 
-  const endedAt = new Date()
-
-  // Rename .tmp.mp4 → .mp4
-  let fileSize: number | null = null
-  let actualFinalPath: string | null = null
   try {
-    await rename(tmpPath, finalPath)
-    const s = await stat(finalPath)
-    fileSize = s.size
-    actualFinalPath = finalPath
-  } catch (err) {
-    rmgrLogger.warn({ scheduleId, recordingId, tmpPath, finalPath, err }, 'failed to rename recording file')
-    // Attempt to use the tmp path directly if rename failed
+    while (!abortController.signal.aborted && Date.now() < endAt.getTime()) {
+      let openResult: Awaited<ReturnType<typeof mirakcClient.openLiveStream>> | null = null
+      try {
+        openResult = await mirakcClient.openLiveStream(channelId, abortController.signal, {
+          priority: RECORDING_PRIORITY
+        })
+        attempt = 0
+
+        const reader = openResult.stream.getReader()
+        try {
+          for (;;) {
+            if (abortController.signal.aborted) break
+            const { value, done } = await reader.read()
+            if (done) break
+            if (value && value.byteLength > 0) {
+              writer.write(value)
+              active.bytesWritten += value.byteLength
+            }
+          }
+        } finally {
+          await reader.cancel().catch(() => {})
+        }
+      } catch (err) {
+        if (abortController.signal.aborted) break
+        attempt += 1
+        rmgrLogger.warn({ scheduleId, recordingId, attempt, err }, 'recording TS stream interrupted; retrying')
+        if (attempt > MAX_RECONNECT_RETRIES) {
+          active.interruptedReason = 'stream_failed'
+          break
+        }
+        const backoffMs = Math.min(5_000, 1_000 * 2 ** (attempt - 1))
+        await sleepWithAbort(backoffMs, abortController.signal)
+      } finally {
+        if (openResult) {
+          await openResult.cancel().catch(() => {})
+        }
+      }
+
+      // If stream ended cleanly before endAt without abort, retry briefly in case of mirakc blip
+      if (!abortController.signal.aborted && Date.now() + 2_000 < endAt.getTime()) {
+        attempt += 1
+        if (attempt > MAX_RECONNECT_RETRIES) {
+          active.interruptedReason = 'stream_ended_early'
+          break
+        }
+        await sleepWithAbort(1_000, abortController.signal)
+      }
+    }
+  } finally {
+    abortController.abort()
     try {
-      const s = await stat(tmpPath)
-      fileSize = s.size
-      actualFinalPath = tmpPath
-    } catch {
-      rmgrLogger.error({ scheduleId, recordingId, tmpPath }, 'recording file not found after ffmpeg exit')
+      await writer.end()
+    } catch (err) {
+      rmgrLogger.warn({ scheduleId, recordingId, err }, 'failed to flush recording file writer')
     }
   }
-
-  const durationSec = Math.round((endedAt.getTime() - startedAt.getTime()) / 1000)
-
-  // Update Recording row
-  try {
-    await prisma.recording.update({
-      where: { id: recordingId },
-      data: {
-        endedAt,
-        filePath: actualFinalPath,
-        sizeBytes: fileSize !== null ? BigInt(fileSize) : null,
-        durationSec,
-        status: 'completed'
-      }
-    })
-    await prisma.recordingSchedule.update({
-      where: { id: scheduleId },
-      data: { status: 'completed' }
-    })
-
-    emitRecordingEvent({ type: 'status-changed', recordingId, status: 'completed' })
-    emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: 'completed' })
-
-    rmgrLogger.info({ scheduleId, recordingId, durationSec, sizeBytes: fileSize }, 'recording completed')
-  } catch (err) {
-    rmgrLogger.error({ scheduleId, recordingId, err }, 'failed to update recording on completion')
-  }
-
-  // 8. Fire thumbnail extraction as background job
-  if (actualFinalPath !== null) {
-    void extractThumbnail(recordingId, actualFinalPath)
-  }
 }
 
-/** Stop a recording in progress (e.g. server shutdown or manual cancel). */
+function finaliseRecording(active: ActiveRecording): Promise<void> {
+  if (active.finalisePromise) return active.finalisePromise
+
+  active.finalisePromise = (async () => {
+    const { scheduleId, recordingId, endTimer, tmpPath, finalPath, startedAt } = active
+
+    clearTimeout(endTimer)
+    activeRecordings.delete(scheduleId)
+
+    const endedAt = new Date()
+    const durationSec = Math.max(0, Math.round((endedAt.getTime() - startedAt.getTime()) / 1000))
+
+    let fileSize: number | null = null
+    let actualFinalPath: string | null = null
+
+    try {
+      const tmpStat = await stat(tmpPath)
+      if (tmpStat.size > 0) {
+        await rename(tmpPath, finalPath)
+        fileSize = tmpStat.size
+        actualFinalPath = finalPath
+      } else {
+        await rm(tmpPath, { force: true }).catch(() => {})
+      }
+    } catch (err) {
+      rmgrLogger.warn({ scheduleId, recordingId, tmpPath, err }, 'recording tmp file missing or unreadable')
+    }
+
+    const failed =
+      actualFinalPath === null ||
+      fileSize === null ||
+      fileSize === 0 ||
+      (active.interruptedReason !== null &&
+        active.interruptedReason !== 'server_shutdown' &&
+        active.interruptedReason !== 'user_stopped')
+
+    const finalRecordingStatus = failed ? ('failed' as const) : ('completed' as const)
+    const finalScheduleStatus = failed ? ('failed' as const) : ('completed' as const)
+    const failureReason = failed
+      ? (active.interruptedReason ?? (fileSize === 0 || fileSize === null ? 'empty_recording' : 'recording_failed'))
+      : null
+
+    try {
+      await prisma.$transaction([
+        prisma.recording.update({
+          where: { id: recordingId },
+          data: {
+            endedAt,
+            filePath: actualFinalPath,
+            sizeBytes: fileSize !== null ? BigInt(fileSize) : null,
+            durationSec,
+            status: finalRecordingStatus
+          }
+        }),
+        prisma.recordingSchedule.update({
+          where: { id: scheduleId },
+          data: {
+            status: finalScheduleStatus,
+            ...(failureReason ? { failureReason } : {})
+          }
+        })
+      ])
+
+      emitRecordingEvent({ type: 'status-changed', recordingId, status: finalRecordingStatus })
+      emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: finalScheduleStatus })
+
+      rmgrLogger.info(
+        { scheduleId, recordingId, status: finalRecordingStatus, durationSec, sizeBytes: fileSize, failureReason },
+        'recording finalised'
+      )
+    } catch (err) {
+      rmgrLogger.error({ scheduleId, recordingId, err }, 'failed to persist recording finalisation')
+    }
+
+    if (!failed && actualFinalPath !== null) {
+      void ensureRecordingThumbnail({
+        id: recordingId,
+        filePath: actualFinalPath,
+        durationSec,
+        status: 'completed',
+        thumbnailUrl: null
+      })
+    }
+  })()
+
+  return active.finalisePromise
+}
+
 async function stopRecording(active: ActiveRecording, reason: string): Promise<void> {
-  const { scheduleId, recordingId, proc, endTimer } = active
-
-  rmgrLogger.info({ scheduleId, recordingId, reason }, 'stopping active recording')
-
-  clearTimeout(endTimer)
-
-  try {
-    proc.kill('SIGTERM')
-  } catch {
-    // Process may already have exited
-  }
-
-  try {
-    await proc.exited
-  } catch {
-    // Ignore
-  }
-
+  rmgrLogger.info(
+    { scheduleId: active.scheduleId, recordingId: active.recordingId, reason },
+    'stopping active recording'
+  )
+  clearTimeout(active.endTimer)
+  active.interruptedReason = reason
+  active.abortController.abort(new Error(reason))
+  await active.streamDone.catch(() => {})
   await finaliseRecording(active)
 }
 
 // ---------------------------------------------------------------------------
-// Thumbnail extraction
-// ---------------------------------------------------------------------------
-
-async function extractThumbnail(recordingId: string, filePath: string): Promise<void> {
-  const thumbPath = filePath.replace(/\.mp4$/, '_thumb.jpg')
-
-  const args = ['-y', '-ss', '60', '-i', filePath, '-vframes', '1', '-q:v', '3', thumbPath]
-
-  try {
-    const proc = Bun.spawn(['ffmpeg', ...args], {
-      stdin: 'ignore',
-      stdout: 'ignore',
-      stderr: 'ignore'
-    })
-    const exitCode = await proc.exited
-    if (exitCode !== 0) {
-      rmgrLogger.warn({ recordingId, thumbPath, exitCode }, 'thumbnail extraction ffmpeg exited non-zero')
-      return
-    }
-
-    const thumbUrl = `/recordings/thumbnails/${path.basename(thumbPath)}`
-    await prisma.recording.update({
-      where: { id: recordingId },
-      data: { thumbnailUrl: thumbUrl }
-    })
-
-    emitRecordingEvent({ type: 'thumbnail-ready', recordingId, thumbnailUrl: thumbUrl })
-    rmgrLogger.info({ recordingId, thumbPath }, 'thumbnail extracted')
-  } catch (err) {
-    rmgrLogger.warn({ recordingId, err }, 'thumbnail extraction failed')
-  }
-}
-
-// ---------------------------------------------------------------------------
-// DB helpers
+// Helpers
 // ---------------------------------------------------------------------------
 
 async function markScheduleFailed(scheduleId: string, reason: string): Promise<void> {
   try {
-    await prisma.recordingSchedule.update({
-      where: { id: scheduleId },
+    await prisma.recordingSchedule.updateMany({
+      where: { id: scheduleId, status: { in: ['pending', 'recording'] } },
       data: { status: 'failed', failureReason: reason }
     })
     emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: 'failed' })
@@ -390,55 +586,17 @@ async function markScheduleFailed(scheduleId: string, reason: string): Promise<v
   }
 }
 
-// ---------------------------------------------------------------------------
-// Stream helpers
-// ---------------------------------------------------------------------------
-
-async function pumpStream(
-  source: ReadableStream<Uint8Array>,
-  proc: ReturnType<typeof Bun.spawn>,
-  childLogger: { debug: (msg: string | object, ...args: unknown[]) => void }
-): Promise<void> {
-  // stdin is FileSink when spawned with stdin: 'pipe'
-  const sink = proc.stdin as import('bun').FileSink
-  const reader = source.getReader()
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      await sink.write(value)
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
     }
-  } catch (err) {
-    childLogger.debug({ err }, 'recording stdin pump error')
-  } finally {
-    try {
-      sink.end()
-    } catch {
-      // stdin may already be closed
-    }
-  }
-}
-
-async function drainStderr(
-  stderr: ReadableStream<Uint8Array>,
-  childLogger: { debug: (msg: string | object, ...args: unknown[]) => void }
-): Promise<void> {
-  const decoder = new TextDecoder()
-  const reader = stderr.getReader()
-  let buffer = ''
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.trim()) childLogger.debug(line)
-      }
-    }
-    if (buffer.trim()) childLogger.debug(buffer)
-  } catch {
-    // Stream closed abruptly
-  }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }

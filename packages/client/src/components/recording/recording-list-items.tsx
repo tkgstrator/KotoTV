@@ -1,4 +1,4 @@
-import type { Recording, RecordingSchedule } from '@kototv/server/src/schemas/Recording.dto'
+import type { Recording, RecordingSchedule } from '@server/schemas/recording.dto'
 import { Link } from '@tanstack/react-router'
 import { format, intervalToDuration } from 'date-fns'
 import { ja } from 'date-fns/locale'
@@ -17,7 +17,7 @@ import {
   AlertDialogTrigger
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
-import { useDeleteRecording } from '@/hooks/useRecordings'
+import { useDeleteRecording } from '@/hooks/use-recordings'
 
 export function formatDuration(sec: number): string {
   const dur = intervalToDuration({ start: 0, end: sec * 1000 })
@@ -179,14 +179,24 @@ export function DoneCard({ rec, channelName }: DoneCardProps) {
   const dateLabel = rec.endedAt ? format(new Date(rec.endedAt), 'yyyy/M/d', { locale: ja }) : '—'
   const durationLabel = rec.durationSec ? formatDuration(rec.durationSec) : null
   const sizeLabel = rec.sizeBytes ? formatBytes(rec.sizeBytes) : null
+  // Remember which URL failed so a new `?v=` URL (SSE thumbnail-ready) retries automatically.
+  const [failedThumbUrl, setFailedThumbUrl] = useState<string | null>(null)
+  const thumbUrl = rec.thumbnailUrl && rec.thumbnailUrl !== failedThumbUrl ? rec.thumbnailUrl : null
 
   return (
     <Link to='/recordings/$id' params={{ id: rec.id }} className='group flex flex-col gap-2 focus-visible:outline-none'>
       {/* 16:9 thumbnail with YouTube-style rounding. Flat muted fill
           when no image is available. */}
       <div className='relative aspect-video w-full overflow-hidden rounded-xl bg-muted transition-[border-radius] group-hover:rounded-lg group-focus-visible:rounded-lg group-focus-visible:ring-2 group-focus-visible:ring-ring'>
-        {rec.thumbnailUrl && (
-          <img src={rec.thumbnailUrl} alt='' className='absolute inset-0 h-full w-full object-cover' />
+        {thumbUrl && (
+          <img
+            src={thumbUrl}
+            alt=''
+            loading='lazy'
+            decoding='async'
+            onError={() => setFailedThumbUrl(thumbUrl)}
+            className='absolute inset-0 h-full w-full object-cover'
+          />
         )}
         {durationLabel && (
           <span className='absolute right-2 bottom-2 rounded-md bg-foreground/85 px-1.5 py-0.5 text-caption font-semibold tabular-nums text-background'>

@@ -4,7 +4,8 @@ import { ja } from 'date-fns/locale'
 import { Pencil, Plus, Star, TimerReset, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { HealthLogTail } from '@/components/settings/HealthLogTail'
+import { AccountTab } from '@/components/settings/account-tab'
+import { HealthLogTail } from '@/components/settings/health-log-tail'
 import { StatusChip } from '@/components/shared/status-chip'
 import {
   AlertDialog,
@@ -26,6 +27,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { useCanManageServer } from '@/hooks/use-auth'
 import {
   useBenchmarkEncodeProfile,
   useBenchmarkHistory,
@@ -34,10 +36,15 @@ import {
   useDeleteEncodeProfile,
   useEncodeProfiles,
   useUpdateEncodeProfile
-} from '@/hooks/useEncodeProfiles'
-import { useHealth } from '@/hooks/useHealth'
-import { type CodecChoice, type QualityChoice, usePlaybackPrefs } from '@/hooks/usePlaybackPrefs'
-import { type ThemeChoice, useTheme } from '@/hooks/useTheme'
+} from '@/hooks/use-encode-profiles'
+import { useHealth } from '@/hooks/use-health'
+import {
+  type CodecChoice,
+  type QualityChoice,
+  type StreamModeChoice,
+  usePlaybackPrefs
+} from '@/hooks/use-playback-prefs'
+import { type ThemeChoice, useTheme } from '@/hooks/use-theme'
 import { cn } from '@/lib/utils'
 import type {
   BenchmarkRequest,
@@ -48,8 +55,8 @@ import type {
   HwAccelType,
   RateControl,
   Resolution
-} from '@/types/EncodeProfile'
-import type { EncodeCodec, EncodeQuality, EncodeTiming } from '@/types/RecordingRule'
+} from '@/types/encode-profile'
+import type { EncodeCodec, EncodeQuality, EncodeTiming } from '@/types/recording-rule'
 
 export const Route = createFileRoute('/settings')({
   component: SettingsPage
@@ -436,12 +443,26 @@ function PlaybackTab() {
             <Row title='自動再生' sub='チャンネル/録画を開いた直後に再生を開始'>
               <Switch checked={prefs.autoplay} onCheckedChange={(v) => update({ autoplay: v })} aria-label='自動再生' />
             </Row>
-            <Row title='低遅延モード' sub='ライブ時にバッファを最小化 (帯域不安定だとカクつく可能性)'>
-              <Switch
-                checked={prefs.lowLatency}
-                onCheckedChange={(v) => update({ lowLatency: v })}
-                aria-label='低遅延モード'
-              />
+            <Row
+              title='ライブ配信方式'
+              sub='標準HLS (安定) / 低遅延HLS (1s+追従) / LL-HLS (約2s) / MPEG-TS (最短・KonomiTV方式)'
+            >
+              <Select
+                value={prefs.streamMode}
+                onValueChange={(v) =>
+                  update({ streamMode: v as StreamModeChoice, lowLatency: v !== 'hls' })
+                }
+              >
+                <SelectTrigger className='h-8 w-[160px] text-[0.75rem]' aria-label='ライブ配信方式'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='hls'>HLS (標準・安定)</SelectItem>
+                  <SelectItem value='hls-low'>HLS (低遅延・追従)</SelectItem>
+                  <SelectItem value='ll-hls'>LL-HLS (超低遅延)</SelectItem>
+                  <SelectItem value='mpegts'>MPEG-TS (最短)</SelectItem>
+                </SelectContent>
+              </Select>
             </Row>
             <Row title='デフォルト音量' sub={`${Math.round(prefs.defaultVolume * 100)}%`}>
               <input
@@ -468,7 +489,7 @@ function PlaybackTab() {
 
 // ─── Encode tab ───────────────────────────────────────────────────────────────
 
-const CODEC_VALUES: EncodeCodec[] = ['avc', 'hevc', 'vp9']
+const CODEC_VALUES: EncodeCodec[] = ['avc', 'hevc']
 const QUALITY_LABELS: Record<EncodeQuality, string> = { high: '高', medium: '中', low: '低' }
 const TIMING_LABELS: Record<EncodeTiming, string> = { immediate: '録画直後', idle: 'アイドル時' }
 const HW_LABELS: Record<HwAccelType, string> = { cpu: 'なし', nvenc: 'NVEnc', vaapi: 'VAAPI' }
@@ -1274,38 +1295,49 @@ function AboutTab() {
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 function SettingsPage() {
+  const canManageServer = useCanManageServer()
+
   return (
-    <Tabs defaultValue='status' className='flex flex-1 flex-col'>
-      {/* Matches the SegmentedFilter on channels/EPG: 48px tall, no bar
-          background, no bottom border, 480px cap so each tab matches the
-          ~160px cell width used elsewhere. `variant="line"` swaps the
-          pill-style active state for an underline via the trigger's
-          ::after, which is what the channel/EPG filter uses visually. */}
+    <Tabs
+      key={canManageServer ? 'admin' : 'member'}
+      defaultValue={canManageServer ? 'status' : 'playback'}
+      className='flex flex-1 flex-col'
+    >
       <div className='sticky top-0 z-10 flex h-page-header w-[600px] max-w-full shrink-0 overflow-x-auto bg-background'>
         <TabsList variant='line' className='h-full! w-full gap-0 p-0'>
-          <TabsTrigger
-            value='status'
-            className='h-full rounded-none px-0 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground/80 data-[state=active]:font-semibold data-[state=active]:text-foreground data-[state=active]:after:bottom-0'
-          >
-            ステータス
-          </TabsTrigger>
+          {canManageServer && (
+            <TabsTrigger
+              value='status'
+              className='h-full rounded-none px-0 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground/80 data-[state=active]:font-semibold data-[state=active]:text-foreground data-[state=active]:after:bottom-0'
+            >
+              ステータス
+            </TabsTrigger>
+          )}
           <TabsTrigger
             value='playback'
             className='h-full rounded-none px-0 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground/80 data-[state=active]:font-semibold data-[state=active]:text-foreground data-[state=active]:after:bottom-0'
           >
             再生
           </TabsTrigger>
-          <TabsTrigger
-            value='encode'
-            className='h-full rounded-none px-0 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground/80 data-[state=active]:font-semibold data-[state=active]:text-foreground data-[state=active]:after:bottom-0'
-          >
-            エンコード
-          </TabsTrigger>
+          {canManageServer && (
+            <TabsTrigger
+              value='encode'
+              className='h-full rounded-none px-0 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground/80 data-[state=active]:font-semibold data-[state=active]:text-foreground data-[state=active]:after:bottom-0'
+            >
+              エンコード
+            </TabsTrigger>
+          )}
           <TabsTrigger
             value='display'
             className='h-full rounded-none px-0 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground/80 data-[state=active]:font-semibold data-[state=active]:text-foreground data-[state=active]:after:bottom-0'
           >
             表示設定
+          </TabsTrigger>
+          <TabsTrigger
+            value='account'
+            className='h-full rounded-none px-0 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground/80 data-[state=active]:font-semibold data-[state=active]:text-foreground data-[state=active]:after:bottom-0'
+          >
+            アカウント
           </TabsTrigger>
           <TabsTrigger
             value='about'
@@ -1316,17 +1348,24 @@ function SettingsPage() {
         </TabsList>
       </div>
 
-      <TabsContent value='status' className='mt-0 flex-1'>
-        <StatusTab />
-      </TabsContent>
+      {canManageServer && (
+        <TabsContent value='status' className='mt-0 flex-1'>
+          <StatusTab />
+        </TabsContent>
+      )}
       <TabsContent value='playback' className='mt-0 flex-1'>
         <PlaybackTab />
       </TabsContent>
-      <TabsContent value='encode' className='mt-0 flex-1'>
-        <EncodeTab />
-      </TabsContent>
+      {canManageServer && (
+        <TabsContent value='encode' className='mt-0 flex-1'>
+          <EncodeTab />
+        </TabsContent>
+      )}
       <TabsContent value='display' className='mt-0 flex-1'>
         <DisplayTab />
+      </TabsContent>
+      <TabsContent value='account' className='mt-0 flex-1'>
+        <AccountTab />
       </TabsContent>
       <TabsContent value='about' className='mt-0 flex-1'>
         <AboutTab />

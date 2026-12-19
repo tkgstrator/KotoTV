@@ -1,15 +1,15 @@
-import type { RecordingSchedule } from '@kototv/server/src/schemas/Recording.dto'
+import type { RecordingSchedule } from '@server/schemas/recording.dto'
 import { createFileRoute } from '@tanstack/react-router'
 import { TriangleAlert } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { RecordingRow, ScheduleRow } from '@/components/recording/recording-list-items'
 import { RecordingsReserveAction } from '@/components/recording/recordings-reserve-action'
 import { SegmentedFilter } from '@/components/shared/segmented-filter'
-import { PageHeader } from '@/components/shell/PageHeader'
+import { PageHeader } from '@/components/shell/page-header'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useRecordingRules } from '@/hooks/useRecordingRules'
-import { useRecordingEvents, useRecordings } from '@/hooks/useRecordings'
+import { useRecordingRules } from '@/hooks/use-recording-rules'
+import { useRecordingEvents, useRecordings } from '@/hooks/use-recordings'
 
 export const Route = createFileRoute('/recordings/pending')({
   component: PendingPage
