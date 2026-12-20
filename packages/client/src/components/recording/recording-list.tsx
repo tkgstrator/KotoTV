@@ -1,9 +1,19 @@
 import type { Recording, RecordingSchedule } from '@server/schemas/recording.dto'
 import { Link } from '@tanstack/react-router'
-import { format, formatDistanceStrict, intervalToDuration } from 'date-fns'
+import { format, formatDistanceStrict } from 'date-fns'
 import { ja } from 'date-fns/locale'
-import { Trash2 } from 'lucide-react'
+import { FileCog, Play, Trash2 } from 'lucide-react'
 import { useState } from 'react'
+import {
+  isWatched,
+  matchesWatchFilter,
+  QualityNote,
+  WatchedBadge,
+  type WatchFilter,
+  WatchProgressBar,
+  watchRatio
+} from '@/components/recording/recording-badges'
+import { formatBytes, formatDuration } from '@/components/recording/recording-list-items'
 import { StatusChip } from '@/components/shared/status-chip'
 import {
   AlertDialog,
@@ -23,6 +33,10 @@ import { useDeleteRecording } from '@/hooks/use-recordings'
 interface RecordingListProps {
   schedules: RecordingSchedule[]
   recordings: Recording[]
+  /** Narrows the DONE grid by watch state (default: all). */
+  watchFilter?: WatchFilter
+  /** Opens the manual encode dialog for a completed recording. */
+  onEncode?: (rec: Recording) => void
 }
 
 function SectionHeader({ label, count }: { label: string; count: number }) {
@@ -35,21 +49,6 @@ function SectionHeader({ label, count }: { label: string; count: number }) {
       <div className='h-px flex-1 bg-border' />
     </div>
   )
-}
-
-function formatDuration(sec: number): string {
-  const dur = intervalToDuration({ start: 0, end: sec * 1000 })
-  const h = String(dur.hours ?? 0).padStart(2, '0')
-  const m = String(dur.minutes ?? 0).padStart(2, '0')
-  const s = String(dur.seconds ?? 0).padStart(2, '0')
-  return `${h}:${m}:${s}`
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)}MB`
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(1)}GB`
 }
 
 function DeleteScheduleButton({ scheduleId }: { scheduleId: string }) {
@@ -109,12 +108,21 @@ function RecordingRow({ rec }: { rec: Recording }) {
           </StatusChip>
           <span className='font-mono text-[0.6875rem] text-muted-foreground'>{rec.channelId}</span>
           {elapsed && <span className='font-mono text-[0.6875rem] text-destructive'>ELAPSED {elapsed}</span>}
+          <QualityNote rec={rec} className='font-mono text-[0.6875rem]' />
         </div>
         {pct !== null && (
           <div className='mt-1 h-[2px] overflow-hidden rounded-full bg-muted'>
             <div className='h-full bg-destructive transition-all' style={{ width: `${pct}%` }} />
           </div>
         )}
+      </div>
+      <div className='flex shrink-0 items-center px-2'>
+        <Button asChild variant='outline' size='sm' className='h-7 gap-1 px-2 font-mono text-[0.6875rem] font-bold'>
+          <Link to='/recordings/$id' params={{ id: rec.id }} aria-label={`${rec.title} を追っかけ再生`}>
+            <Play className='size-3 fill-current' />
+            追っかけ再生
+          </Link>
+        </Button>
       </div>
     </div>
   )
@@ -188,61 +196,79 @@ function FailRow({ rec }: { rec: Recording }) {
   )
 }
 
-function DoneCard({ rec }: { rec: Recording }) {
+function DoneCard({ rec, onEncode }: { rec: Recording; onEncode?: ((rec: Recording) => void) | undefined }) {
   const dateLabel = rec.endedAt ? format(new Date(rec.endedAt), 'yyyy-MM-dd', { locale: ja }) : '—'
   const durationLabel = rec.durationSec ? formatDuration(rec.durationSec) : null
   const sizeLabel = rec.sizeBytes ? formatBytes(rec.sizeBytes) : null
   // Remember which URL failed so a new `?v=` URL (SSE thumbnail-ready) retries automatically.
   const [failedThumbUrl, setFailedThumbUrl] = useState<string | null>(null)
   const thumbUrl = rec.thumbnailUrl && rec.thumbnailUrl !== failedThumbUrl ? rec.thumbnailUrl : null
+  const watched = isWatched(rec)
 
   return (
-    <Link
-      to='/recordings/$id'
-      params={{ id: rec.id }}
-      className='flex flex-col bg-card transition-colors hover:bg-muted/40 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-ring'
-    >
-      <div className='relative w-full pt-[56.25%]'>
-        {thumbUrl ? (
-          <img
-            src={thumbUrl}
-            alt={rec.title}
-            loading='lazy'
-            decoding='async'
-            onError={() => setFailedThumbUrl(thumbUrl)}
-            className='absolute inset-0 h-full w-full object-cover'
-          />
-        ) : (
-          <Skeleton className='absolute inset-0 h-full w-full rounded-none' />
-        )}
-        <span className='absolute left-1.5 top-1.5 rounded-sm bg-foreground/75 px-1 py-0.5 font-mono text-[0.5625rem] font-bold text-background backdrop-blur-sm'>
-          {rec.channelId}
-        </span>
-        {durationLabel && (
-          <span className='absolute bottom-1.5 right-1.5 rounded-sm bg-foreground/80 px-1 py-0.5 font-mono text-[0.5625rem] font-bold text-background'>
-            {durationLabel}
+    <div className='relative flex flex-col bg-card transition-colors hover:bg-muted/40'>
+      <Link
+        to='/recordings/$id'
+        params={{ id: rec.id }}
+        className='flex flex-col focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-ring'
+      >
+        <div className='relative w-full pt-[56.25%]'>
+          {thumbUrl ? (
+            <img
+              src={thumbUrl}
+              alt={rec.title}
+              loading='lazy'
+              decoding='async'
+              onError={() => setFailedThumbUrl(thumbUrl)}
+              className='absolute inset-0 h-full w-full object-cover'
+            />
+          ) : (
+            <Skeleton className='absolute inset-0 h-full w-full rounded-none' />
+          )}
+          <span className='absolute left-1.5 top-1.5 rounded-sm bg-foreground/75 px-1 py-0.5 font-mono text-[0.5625rem] font-bold text-background backdrop-blur-sm'>
+            {rec.channelId}
           </span>
-        )}
-      </div>
-      <div className='flex flex-col gap-1 px-2.5 py-2'>
-        <span className='truncate font-mono text-[0.75rem] font-semibold text-foreground'>{rec.title}</span>
-        <div className='flex items-center gap-1.5'>
-          <StatusChip variant='done' size='sm'>
-            DONE
-          </StatusChip>
-          <span className='font-mono text-[0.6875rem] text-muted-foreground'>{dateLabel}</span>
-          {sizeLabel && <span className='ml-auto font-mono text-[0.6875rem] text-muted-foreground'>{sizeLabel}</span>}
+          {watched && <WatchedBadge className='absolute bottom-1.5 left-1.5 font-mono' />}
+          {durationLabel && (
+            <span className='absolute bottom-1.5 right-1.5 rounded-sm bg-foreground/80 px-1 py-0.5 font-mono text-[0.5625rem] font-bold text-background'>
+              {durationLabel}
+            </span>
+          )}
+          <WatchProgressBar ratio={watched ? null : watchRatio(rec)} />
         </div>
-      </div>
-    </Link>
+        <div className='flex flex-col gap-1 px-2.5 py-2'>
+          <span className='truncate font-mono text-[0.75rem] font-semibold text-foreground'>{rec.title}</span>
+          <div className='flex items-center gap-1.5'>
+            <StatusChip variant='done' size='sm'>
+              {rec.encodedProfileId ? 'ENC' : 'DONE'}
+            </StatusChip>
+            <span className='font-mono text-[0.6875rem] text-muted-foreground'>{dateLabel}</span>
+            <QualityNote rec={rec} className='font-mono text-[0.6875rem]' />
+            {sizeLabel && <span className='ml-auto font-mono text-[0.6875rem] text-muted-foreground'>{sizeLabel}</span>}
+          </div>
+        </div>
+      </Link>
+      {onEncode && (
+        <Button
+          variant='ghost'
+          size='icon'
+          className='absolute right-1.5 top-1.5 size-7 rounded-sm bg-foreground/60 text-background hover:bg-foreground/80 hover:text-background'
+          aria-label={`${rec.title} をエンコード`}
+          title='エンコード'
+          onClick={() => onEncode(rec)}
+        >
+          <FileCog className='size-3.5' />
+        </Button>
+      )}
+    </div>
   )
 }
 
-export function RecordingList({ schedules, recordings }: RecordingListProps) {
+export function RecordingList({ schedules, recordings, watchFilter = 'all', onEncode }: RecordingListProps) {
   const recNow = recordings.filter((r) => r.status === 'recording')
   const scheduled = schedules.filter((s) => s.status === 'pending')
   const failed = recordings.filter((r) => r.status === 'failed')
-  const done = recordings.filter((r) => r.status === 'completed')
+  const done = recordings.filter((r) => r.status === 'completed' && matchesWatchFilter(r, watchFilter))
 
   return (
     <div className='pb-16'>
@@ -288,7 +314,7 @@ export function RecordingList({ schedules, recordings }: RecordingListProps) {
         ) : (
           <div className='grid grid-cols-[repeat(auto-fill,minmax(240px,1fr))] gap-px bg-border'>
             {done.map((r) => (
-              <DoneCard key={r.id} rec={r} />
+              <DoneCard key={r.id} rec={r} onEncode={onEncode} />
             ))}
           </div>
         )}

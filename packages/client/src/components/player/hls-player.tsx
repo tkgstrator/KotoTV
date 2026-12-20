@@ -1,6 +1,26 @@
 import Hls from 'hls.js'
-import { forwardRef, useEffect, useRef } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
+import { decidePendingSeek, seekLanded } from '@/lib/pending-seek'
 import { cn } from '@/lib/utils'
+
+/** Dispatched on the <video> by user-initiated seeks so a deferred resume seek can step aside. */
+export const USER_SEEK_EVENT = 'kototv:user-seek'
+
+export function userSeek(video: HTMLVideoElement, seconds: number) {
+  video.currentTime = Math.max(0, seconds)
+  video.dispatchEvent(new Event(USER_SEEK_EVENT))
+}
+
+/** A seek that lands away from its target is retried this many times before giving up. */
+const MAX_PENDING_SEEK_ATTEMPTS = 3
+
+export type PendingSeekOutcome = 'seeked' | 'cancelled' | 'ended'
+
+/** Deferred seek bound to one destination stream; `token` identifies it when it settles. */
+export interface PendingSeek {
+  targetSec: number
+  token: number
+}
 
 export interface HlsPlayerProps {
   playlistUrl: string
@@ -12,6 +32,15 @@ export interface HlsPlayerProps {
   ariaLabel?: string
   lowLatencyMode?: boolean
   streamMode?: 'hls' | 'hls-low' | 'll-hls'
+  /**
+   * Recording / chase playback (EVENT playlist). hls.js treats an open EVENT playlist as live and
+   * would start near the live edge, so recordings pin `startPosition` (default 0).
+   */
+  vod?: boolean
+  startPosition?: number
+  /** Deferred seek (resume / audio switch). Applied once a seekable range contains the target. */
+  pendingSeek?: PendingSeek | null
+  onPendingSeekSettled?: (token: number, outcome: PendingSeekOutcome) => void
 }
 
 const MAX_RETRIES = 3
@@ -35,12 +64,20 @@ export const HlsPlayer = forwardRef<HTMLVideoElement, HlsPlayerProps>(
       muted = false,
       ariaLabel,
       lowLatencyMode = false,
-      streamMode
+      streamMode,
+      vod = false,
+      startPosition,
+      pendingSeek = null,
+      onPendingSeekSettled
     },
     ref
   ) => {
-    const internalRef = useRef<HTMLVideoElement>(null)
-    const videoRef = (ref as React.RefObject<HTMLVideoElement>) ?? internalRef
+    // Always drive the element through an internal ref; the forwarded ref (object or callback)
+    // receives the same element, so callers can use a state-backed callback ref.
+    const videoRef = useRef<HTMLVideoElement>(null)
+    useImperativeHandle(ref, () => videoRef.current as HTMLVideoElement, [])
+    /** Final duration once the playlist is closed (ENDLIST); null while an EVENT playlist still grows. */
+    const finalDurationRef = useRef<number | null>(null)
 
     // Stash callbacks in refs so they don't retrigger the hls.js effect when
     // a parent passes inline arrow functions. Previously the effect re-ran
@@ -49,14 +86,19 @@ export const HlsPlayer = forwardRef<HTMLVideoElement, HlsPlayerProps>(
     // requests, which produced the "thousands of GET /playlist.m3u8" storm.
     const onErrorRef = useRef(onError)
     const onReadyRef = useRef(onReady)
+    const onSettledRef = useRef(onPendingSeekSettled)
+    const startPositionRef = useRef(startPosition)
     onErrorRef.current = onError
     onReadyRef.current = onReady
+    onSettledRef.current = onPendingSeekSettled
+    startPositionRef.current = startPosition
 
     useEffect(() => {
       const video = videoRef.current
       if (!video) return
 
       let retryCount = 0
+      finalDurationRef.current = null
 
       // Prefer hls.js wherever it is supported (all Chromium / Firefox). Only
       // fall back to the native <video src> path for browsers that cannot
@@ -67,6 +109,10 @@ export const HlsPlayer = forwardRef<HTMLVideoElement, HlsPlayerProps>(
       if (!Hls.isSupported()) {
         if (video.canPlayType('application/vnd.apple.mpegurl')) {
           video.src = playlistUrl
+          const onNativeDuration = () => {
+            finalDurationRef.current = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null
+          }
+          video.addEventListener('durationchange', onNativeDuration)
           if (autoPlay) {
             // Try with sound first; if the browser blocks unmuted autoplay
             // (no prior user gesture / low MEI), fall back to muted playback.
@@ -76,15 +122,16 @@ export const HlsPlayer = forwardRef<HTMLVideoElement, HlsPlayerProps>(
             })
           }
           onReadyRef.current?.()
-          return
+          return () => video.removeEventListener('durationchange', onNativeDuration)
         }
         onErrorRef.current?.(new Error('HLS not supported in this browser'))
         return
       }
 
       const effectiveMode = streamMode ?? (lowLatencyMode ? 'll-hls' : 'hls')
-      const hlsConfig =
-        effectiveMode === 'll-hls'
+      const hlsConfig = vod
+        ? { startPosition: startPositionRef.current ?? 0 }
+        : effectiveMode === 'll-hls'
           ? {
               lowLatencyMode: true,
               liveSyncDurationCount: 1.5,
@@ -125,6 +172,10 @@ export const HlsPlayer = forwardRef<HTMLVideoElement, HlsPlayerProps>(
         }
       })
 
+      hls.on(Hls.Events.LEVEL_LOADED, (_e, data) => {
+        finalDurationRef.current = data.details.live ? null : data.details.totalduration
+      })
+
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         onReadyRef.current?.()
         if (autoPlay) {
@@ -143,9 +194,64 @@ export const HlsPlayer = forwardRef<HTMLVideoElement, HlsPlayerProps>(
       return () => {
         hls.destroy()
       }
-      // videoRef is a RefObject (stable); onError/onReady are captured via refs above.
-      // Only playlistUrl, autoPlay, lowLatencyMode, and streamMode should re-init the player.
-    }, [playlistUrl, autoPlay, videoRef, lowLatencyMode, streamMode])
+      // videoRef is a stable useRef; onError/onReady are captured via refs above.
+      // Only playlistUrl, autoPlay, lowLatencyMode, streamMode and vod should re-init the player.
+    }, [playlistUrl, autoPlay, lowLatencyMode, streamMode, vod])
+
+    // Deferred seek: a fresh FFmpeg session starts at t=0, so seeking before the EVENT playlist
+    // reaches the target would clamp to the edge. Wait until a seekable range contains the target,
+    // seek, and only settle once `seeked` confirms the element actually landed there.
+    const pendingToken = pendingSeek?.token ?? null
+    const pendingTarget = pendingSeek?.targetSec ?? null
+    useEffect(() => {
+      const video = videoRef.current
+      if (!video || pendingToken === null || pendingTarget === null) return
+      const token = pendingToken
+      const target = pendingTarget
+      let settled = false
+      let inFlight = false
+      let attempts = 0
+      const settle = (outcome: PendingSeekOutcome) => {
+        if (settled) return
+        settled = true
+        onSettledRef.current?.(token, outcome)
+      }
+      const tryApply = () => {
+        if (settled || inFlight) return
+        const decision = decidePendingSeek({
+          target,
+          ended: video.ended,
+          finalDurationSec: finalDurationRef.current,
+          seekable: video.seekable
+        })
+        if (decision === 'ended') return settle('ended')
+        if (decision === 'wait') return
+        inFlight = true
+        attempts += 1
+        video.currentTime = target
+      }
+      const onSeeked = () => {
+        if (settled || !inFlight) return
+        inFlight = false
+        if (seekLanded(video.currentTime, target)) return settle('seeked')
+        if (attempts >= MAX_PENDING_SEEK_ATTEMPTS) return settle('cancelled')
+        tryApply()
+      }
+      const onUserSeek = () => settle('cancelled')
+      const onEnded = () => settle('ended')
+      const events = ['loadedmetadata', 'durationchange', 'progress', 'timeupdate'] as const
+      for (const e of events) video.addEventListener(e, tryApply)
+      video.addEventListener('seeked', onSeeked)
+      video.addEventListener('ended', onEnded)
+      video.addEventListener(USER_SEEK_EVENT, onUserSeek)
+      tryApply()
+      return () => {
+        for (const e of events) video.removeEventListener(e, tryApply)
+        video.removeEventListener('seeked', onSeeked)
+        video.removeEventListener('ended', onEnded)
+        video.removeEventListener(USER_SEEK_EVENT, onUserSeek)
+      }
+    }, [pendingToken, pendingTarget])
 
     return (
       <video

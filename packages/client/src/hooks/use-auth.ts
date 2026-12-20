@@ -127,9 +127,11 @@ export function useLogout() {
       await api.api.auth.logout.$post()
     },
     onSuccess: () => {
-      // Playback positions are per-user: drop cached recordings/history so the next user never sees them.
+      // Playback positions and encode jobs are per-user: drop them so the next user never sees them.
+      // (Playback history lives under ['recordings', 'history'] and is removed with ['recordings'].)
       qc.removeQueries({ queryKey: ['recordings'] })
       qc.removeQueries({ queryKey: ['recording-history'] })
+      qc.removeQueries({ queryKey: ['encode-jobs'] })
       void qc.invalidateQueries({ queryKey: ['auth'] })
       void qc.invalidateQueries({ queryKey: ['users'] })
     }

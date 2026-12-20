@@ -1,10 +1,14 @@
 import { Maximize, Minimize, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX } from 'lucide-react'
 import type * as React from 'react'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { AudioTrackPicker, type AudioTrackPickerProps } from '@/components/player/audio-track-picker'
+import { userSeek } from '@/components/player/hls-player'
 import { type Chapter, SeekbarChapters } from '@/components/player/seekbar-chapters'
+import { StatusChip } from '@/components/shared/status-chip'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import type { StreamModeChoice } from '@/hooks/use-playback-prefs'
+import { effectiveVideoDuration } from '@/hooks/use-recording-playback'
 import { cn } from '@/lib/utils'
 
 const PLAYBACK_RATES = [0.5, 1.0, 1.25, 1.5, 2.0] as const
@@ -38,18 +42,22 @@ export interface PlayerControlsProps {
   onQualityChange?: (quality: 'low' | 'mid' | 'high') => void
   streamMode?: StreamModeChoice
   onStreamModeChange?: (mode: StreamModeChoice) => void
+  /** Audio track / dual-mono selector; omitted → no picker. */
+  audio?: AudioTrackPickerProps | undefined
+  /** Chase playback of an in-progress recording (growing EVENT playlist). */
+  isChase?: boolean
+  /** Changes when a new <video> element mounts (e.g. stream sessionId) so listeners re-bind. */
+  mediaKey?: string | undefined
+}
+
+/** Duration that keeps growing during chase playback (`video.duration` may be Infinity/NaN). */
+function durationOf(v: HTMLVideoElement): number {
+  return effectiveVideoDuration(v.duration, v.seekable) ?? 0
 }
 
 /**
- * Shared control bar for live view (isLive=true) and recording playback (isLive=false, Phase 5).
- *
- * When isLive=true:
- *   - Seek bar is read-only (role="progressbar"), tracking live edge via hls.js liveSyncPosition
- *   - Skip ±10s and playback rate controls are rendered but aria-disabled + pointer-events-none
- *
- * When isLive=false:
- *   - Seek bar is interactive (role="slider")
- *   - All controls are fully enabled
+ * Shared control bar for live view (isLive=true: no seek row / skip / rate) and recording
+ * playback (isLive=false: interactive seek bar, skip ±10s, rate, chase badge, audio picker).
  */
 export function PlayerControls({
   isLive,
@@ -61,7 +69,10 @@ export function PlayerControls({
   quality: _quality,
   onQualityChange,
   streamMode,
-  onStreamModeChange
+  onStreamModeChange,
+  audio,
+  isChase = false,
+  mediaKey
 }: PlayerControlsProps) {
   const [isPlaying, setIsPlaying] = useState(false)
   const [isMuted, setIsMuted] = useState(false)
@@ -80,10 +91,12 @@ export function PlayerControls({
     setIsPlaying(!v.paused)
     setIsMuted(v.muted)
     setCurrentTime(v.currentTime)
-    setDuration(v.duration || 0)
-    if (v.duration) setProgress(v.currentTime / v.duration)
+    const d = durationOf(v)
+    setDuration(d)
+    if (d) setProgress(v.currentTime / d)
   }, [videoRef])
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: mediaKey re-binds listeners to a freshly mounted <video>
   useEffect(() => {
     const v = videoRef.current
     if (!v) return
@@ -91,12 +104,14 @@ export function PlayerControls({
     const onPlay = () => setIsPlaying(true)
     const onPause = () => setIsPlaying(false)
     const onVolumeChange = () => setIsMuted(v.muted)
-    const onDurationChange = () => setDuration(v.duration || 0)
+    const onDurationChange = () => setDuration(durationOf(v))
 
     const tickProgress = () => {
-      if (!v.paused && v.duration) {
+      const d = durationOf(v)
+      if (!v.paused && d) {
         setCurrentTime(v.currentTime)
-        setProgress(v.currentTime / v.duration)
+        setDuration(d)
+        setProgress(Math.min(1, v.currentTime / d))
       }
       progressRafRef.current = requestAnimationFrame(tickProgress)
     }
@@ -106,6 +121,8 @@ export function PlayerControls({
     v.addEventListener('pause', onPause)
     v.addEventListener('volumechange', onVolumeChange)
     v.addEventListener('durationchange', onDurationChange)
+    v.addEventListener('progress', onDurationChange)
+    v.addEventListener('seeked', syncState)
     syncState()
 
     const onFullscreenChange = () => setIsFullscreen(!!document.fullscreenElement)
@@ -116,10 +133,12 @@ export function PlayerControls({
       v.removeEventListener('pause', onPause)
       v.removeEventListener('volumechange', onVolumeChange)
       v.removeEventListener('durationchange', onDurationChange)
+      v.removeEventListener('progress', onDurationChange)
+      v.removeEventListener('seeked', syncState)
       document.removeEventListener('fullscreenchange', onFullscreenChange)
       if (progressRafRef.current !== null) cancelAnimationFrame(progressRafRef.current)
     }
-  }, [syncState, videoRef])
+  }, [syncState, videoRef, mediaKey])
 
   const togglePlay = () => {
     const v = videoRef.current
@@ -152,16 +171,17 @@ export function PlayerControls({
   const skip = (seconds: number) => {
     const v = videoRef.current
     if (!v || isLive) return
-    v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + seconds))
+    userSeek(v, Math.min(durationOf(v) || v.currentTime + seconds, v.currentTime + seconds))
   }
 
   const handleSeek = (e: React.MouseEvent<HTMLDivElement>) => {
     if (isLive) return
     const v = videoRef.current
-    if (!v?.duration) return
+    const d = v ? durationOf(v) : 0
+    if (!v || !d) return
     const rect = e.currentTarget.getBoundingClientRect()
-    const ratio = (e.clientX - rect.left) / rect.width
-    v.currentTime = Math.max(0, Math.min(v.duration, ratio * v.duration))
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width))
+    userSeek(v, ratio * d)
   }
 
   const handleSeekKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -219,6 +239,11 @@ export function PlayerControls({
           <span className='font-mono text-[0.6rem] tabular-nums text-muted-foreground min-w-[3.5rem] text-right'>
             {formatTime(duration)}
           </span>
+          {isChase && (
+            <StatusChip variant='rec' dot size='sm' className='shrink-0'>
+              追っかけ再生
+            </StatusChip>
+          )}
         </div>
       )}
 
@@ -313,6 +338,8 @@ export function PlayerControls({
             </SelectContent>
           </Select>
         )}
+
+        {audio && <AudioTrackPicker {...audio} />}
 
         {/* Quality picker — wires to onQualityChange when provided */}
         <Select

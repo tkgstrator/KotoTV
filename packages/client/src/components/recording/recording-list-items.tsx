@@ -2,8 +2,15 @@ import type { Recording, RecordingSchedule } from '@server/schemas/recording.dto
 import { Link } from '@tanstack/react-router'
 import { format, intervalToDuration } from 'date-fns'
 import { ja } from 'date-fns/locale'
-import { Trash2 } from 'lucide-react'
+import { FileCog, Play, Trash2 } from 'lucide-react'
 import { useState } from 'react'
+import {
+  isWatched,
+  QualityNote,
+  WatchedBadge,
+  WatchProgressBar,
+  watchRatio
+} from '@/components/recording/recording-badges'
 import { StatusChip } from '@/components/shared/status-chip'
 import {
   AlertDialog,
@@ -158,12 +165,22 @@ export function RecordingRow({ rec }: { rec: Recording }) {
           </StatusChip>
           <span className='text-caption text-muted-foreground'>{rec.channelId}</span>
           {elapsed && <span className='text-caption text-destructive'>{elapsed}</span>}
+          <QualityNote rec={rec} className='text-caption' />
         </div>
         {pct !== null && (
           <div className='mt-1 h-[2px] overflow-hidden rounded-full bg-muted'>
             <div className='h-full bg-destructive transition-all' style={{ width: `${pct}%` }} />
           </div>
         )}
+      </div>
+      {/* Chase playback: the server streams the growing file while recording continues. */}
+      <div className='flex shrink-0 items-center px-2'>
+        <Button asChild variant='outline' size='sm' className='h-7 gap-1 px-2.5 text-caption font-semibold'>
+          <Link to='/recordings/$id' params={{ id: rec.id }} aria-label={`${rec.title} を追っかけ再生`}>
+            <Play className='size-3 fill-current' />
+            追っかけ再生
+          </Link>
+        </Button>
       </div>
     </div>
   )
@@ -173,51 +190,85 @@ interface DoneCardProps {
   rec: Recording
   /** Friendly channel name to show under the title (e.g. "NHK総合"). */
   channelName?: string | undefined
+  /** Opens the manual encode dialog; omitted → no encode action. */
+  onEncode?: ((rec: Recording) => void) | undefined
 }
 
-export function DoneCard({ rec, channelName }: DoneCardProps) {
+export function DoneCard({ rec, channelName, onEncode }: DoneCardProps) {
   const dateLabel = rec.endedAt ? format(new Date(rec.endedAt), 'yyyy/M/d', { locale: ja }) : '—'
   const durationLabel = rec.durationSec ? formatDuration(rec.durationSec) : null
   const sizeLabel = rec.sizeBytes ? formatBytes(rec.sizeBytes) : null
   // Remember which URL failed so a new `?v=` URL (SSE thumbnail-ready) retries automatically.
   const [failedThumbUrl, setFailedThumbUrl] = useState<string | null>(null)
   const thumbUrl = rec.thumbnailUrl && rec.thumbnailUrl !== failedThumbUrl ? rec.thumbnailUrl : null
+  const watched = isWatched(rec)
+  const ratio = watched ? null : watchRatio(rec)
 
   return (
-    <Link to='/recordings/$id' params={{ id: rec.id }} className='group flex flex-col gap-2 focus-visible:outline-none'>
-      {/* 16:9 thumbnail with YouTube-style rounding. Flat muted fill
+    <div className='group/card flex flex-col gap-2'>
+      <Link
+        to='/recordings/$id'
+        params={{ id: rec.id }}
+        className='group flex flex-col gap-2 focus-visible:outline-none'
+      >
+        {/* 16:9 thumbnail with YouTube-style rounding. Flat muted fill
           when no image is available. */}
-      <div className='relative aspect-video w-full overflow-hidden rounded-xl bg-muted transition-[border-radius] group-hover:rounded-lg group-focus-visible:rounded-lg group-focus-visible:ring-2 group-focus-visible:ring-ring'>
-        {thumbUrl && (
-          <img
-            src={thumbUrl}
-            alt=''
-            loading='lazy'
-            decoding='async'
-            onError={() => setFailedThumbUrl(thumbUrl)}
-            className='absolute inset-0 h-full w-full object-cover'
-          />
-        )}
-        {durationLabel && (
-          <span className='absolute right-2 bottom-2 rounded-md bg-foreground/85 px-1.5 py-0.5 text-caption font-semibold tabular-nums text-background'>
-            {durationLabel}
-          </span>
-        )}
-      </div>
+        <div className='relative aspect-video w-full overflow-hidden rounded-xl bg-muted transition-[border-radius] group-hover:rounded-lg group-focus-visible:rounded-lg group-focus-visible:ring-2 group-focus-visible:ring-ring'>
+          {thumbUrl && (
+            <img
+              src={thumbUrl}
+              alt=''
+              loading='lazy'
+              decoding='async'
+              onError={() => setFailedThumbUrl(thumbUrl)}
+              className='absolute inset-0 h-full w-full object-cover'
+            />
+          )}
+          {watched && <WatchedBadge className='absolute left-2 top-2' />}
+          {durationLabel && (
+            <span className='absolute right-2 bottom-2 rounded-md bg-foreground/85 px-1.5 py-0.5 text-caption font-semibold tabular-nums text-background'>
+              {durationLabel}
+            </span>
+          )}
+          <WatchProgressBar ratio={ratio} />
+        </div>
+      </Link>
 
       {/* Meta rows — title, channel, date + size. Matches YouTube's
-          two-line title + muted metadata below. */}
-      <div className='flex flex-col gap-0.5 px-0.5'>
-        <h3 className='line-clamp-2 text-subheadline font-semibold leading-[1.3] text-foreground group-hover:text-foreground'>
-          {rec.title}
-        </h3>
-        {channelName && <p className='truncate text-footnote text-muted-foreground'>{channelName}</p>}
-        <p className='truncate text-footnote text-muted-foreground'>
-          {dateLabel}
-          {sizeLabel && ` · ${sizeLabel}`}
-        </p>
+          two-line title + muted metadata below. The encode action sits
+          beside (not inside) the link so it stays a valid, separate control. */}
+      <div className='flex items-start gap-1 px-0.5'>
+        <Link
+          to='/recordings/$id'
+          params={{ id: rec.id }}
+          tabIndex={-1}
+          className='flex min-w-0 flex-1 flex-col gap-0.5'
+        >
+          <h3 className='line-clamp-2 text-subheadline font-semibold leading-[1.3] text-foreground'>{rec.title}</h3>
+          {channelName && <p className='truncate text-footnote text-muted-foreground'>{channelName}</p>}
+          <p className='flex min-w-0 items-center gap-1.5 text-footnote text-muted-foreground'>
+            <span className='truncate'>
+              {dateLabel}
+              {sizeLabel && ` · ${sizeLabel}`}
+            </span>
+            {rec.encodedProfileId && <span className='shrink-0'>· 変換済</span>}
+            <QualityNote rec={rec} />
+          </p>
+        </Link>
+        {onEncode && (
+          <Button
+            variant='ghost'
+            size='icon'
+            className='size-8 shrink-0 text-muted-foreground opacity-70 hover:text-foreground group-hover/card:opacity-100'
+            aria-label={`${rec.title} をエンコード`}
+            title='エンコード'
+            onClick={() => onEncode(rec)}
+          >
+            <FileCog className='size-4' />
+          </Button>
+        )}
       </div>
-    </Link>
+    </div>
   )
 }
 

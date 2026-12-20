@@ -1,206 +1,211 @@
-import { createFileRoute } from '@tanstack/react-router'
-import { format, subMinutes } from 'date-fns'
+import { createFileRoute, Link } from '@tanstack/react-router'
+import { format } from 'date-fns'
 import { ja } from 'date-fns/locale'
-import { TriangleAlert } from 'lucide-react'
-import { useState } from 'react'
+import { TriangleAlert, X } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { formatBytes } from '@/components/recording/recording-list-items'
 import { RecordingsReserveAction } from '@/components/recording/recordings-reserve-action'
 import { SegmentedFilter } from '@/components/shared/segmented-filter'
+import { StatusChip, type StatusVariant } from '@/components/shared/status-chip'
 import { PageHeader } from '@/components/shell/page-header'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger
+} from '@/components/ui/alert-dialog'
+import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { isActiveEncodeStatus, useCancelEncodeJob, useEncodeQueue } from '@/hooks/use-encode-jobs'
+import { useRecordingEvents } from '@/hooks/use-recordings'
 import { cn } from '@/lib/utils'
+import type { EncodeJob, EncodeJobStatus } from '@/types/encode-profile'
 
 export const Route = createFileRoute('/recordings/encoding')({
   component: EncodePage
 })
 
-// ─── Dummy queue ────────────────────────────────────────────────────────────
-//
-// The transcode worker isn't wired up yet; show a plausible queue so the
-// layout isn't empty. Each entry roughly mirrors the shape we expect the
-// API to return once the worker ships.
+type JobFilter = 'active' | 'completed' | 'failed' | 'all'
 
-type EncodeStatus = 'encoding' | 'waiting'
-
-interface EncodeJob {
-  id: string
-  title: string
-  channel: string
-  sourceCodec: string
-  sourceSizeMB: number
-  targetCodec: 'AVC' | 'HEVC'
-  targetSizeMB: number
-  /** Minutes ago the job started (only meaningful when status === 'encoding'). */
-  startedMinutesAgo?: number
-  /** Minutes until completion (only meaningful when status === 'encoding'). */
-  etaMinutes?: number
-  /** 0–1 progress (only meaningful when status === 'encoding'). */
-  progress?: number
-  status: EncodeStatus
-  /** Queue position starting at 1 (only meaningful when status === 'waiting'). */
-  queuePos?: number
+const FILTER_MATCH: Record<JobFilter, (s: EncodeJobStatus) => boolean> = {
+  active: isActiveEncodeStatus,
+  completed: (s) => s === 'completed',
+  failed: (s) => s === 'failed' || s === 'cancelled',
+  all: () => true
 }
 
-const DUMMY_JOBS: readonly EncodeJob[] = [
-  {
-    id: 'enc-1',
-    title: 'クローズアップ現代 「AI 時代の医療革命」',
-    channel: 'NHK総合1',
-    sourceCodec: 'MPEG-2 TS',
-    sourceSizeMB: 6_400,
-    targetCodec: 'HEVC',
-    targetSizeMB: 960,
-    status: 'encoding',
-    startedMinutesAgo: 12,
-    etaMinutes: 8,
-    progress: 0.6
-  },
-  {
-    id: 'enc-2',
-    title: '報道ステーション',
-    channel: 'テレビ朝日',
-    sourceCodec: 'MPEG-2 TS',
-    sourceSizeMB: 12_300,
-    targetCodec: 'HEVC',
-    targetSizeMB: 1_850,
-    status: 'waiting',
-    queuePos: 1
-  },
-  {
-    id: 'enc-3',
-    title: '深夜アニメ枠 第 8 話「夜明けまで」',
-    channel: 'TOKYO MX',
-    sourceCodec: 'MPEG-2 TS',
-    sourceSizeMB: 4_900,
-    targetCodec: 'AVC',
-    targetSizeMB: 820,
-    status: 'waiting',
-    queuePos: 2
-  },
-  {
-    id: 'enc-4',
-    title: 'ガイアの夜明け「町工場 X 世界市場」',
-    channel: 'テレビ東京',
-    sourceCodec: 'MPEG-2 TS',
-    sourceSizeMB: 11_200,
-    targetCodec: 'HEVC',
-    targetSizeMB: 1_700,
-    status: 'waiting',
-    queuePos: 3
-  },
-  {
-    id: 'enc-5',
-    title: '映像詩 にっぽんの風景',
-    channel: 'NHK BS',
-    sourceCodec: 'H.264',
-    sourceSizeMB: 9_800,
-    targetCodec: 'HEVC',
-    targetSizeMB: 1_400,
-    status: 'waiting',
-    queuePos: 4
-  }
-]
-
-// ─── Helpers ────────────────────────────────────────────────────────────────
-
-function formatMB(mb: number): string {
-  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`
-  return `${mb} MB`
+const EMPTY_MESSAGES: Record<JobFilter, string> = {
+  active: '進行中のジョブはありません',
+  completed: '完了したジョブはありません',
+  failed: '失敗・キャンセルされたジョブはありません',
+  all: 'エンコードジョブはありません'
 }
 
-function etaLabel(minutes: number): string {
-  if (minutes < 60) return `残り ${minutes} 分`
-  const h = Math.floor(minutes / 60)
-  const m = minutes % 60
-  return m > 0 ? `残り ${h} 時間 ${m} 分` : `残り ${h} 時間`
+const STATUS_META: Record<EncodeJobStatus, { label: string; variant: StatusVariant }> = {
+  pending: { label: '待機中', variant: 'sched' },
+  running: { label: 'エンコード中', variant: 'info' },
+  completed: { label: '完了', variant: 'ok' },
+  failed: { label: '失敗', variant: 'err' },
+  cancelled: { label: 'キャンセル', variant: 'muted' }
 }
 
-// ─── Row ────────────────────────────────────────────────────────────────────
+const TIMING_LABELS: Record<EncodeJob['timing'], string> = { immediate: '今すぐ', idle: 'アイドル時' }
+
+function sizeDelta(job: EncodeJob): string | null {
+  if (job.originalSizeBytes === null) return null
+  const from = formatBytes(job.originalSizeBytes)
+  if (job.encodedSizeBytes === null) return from
+  const pct = job.originalSizeBytes > 0 ? Math.round((1 - job.encodedSizeBytes / job.originalSizeBytes) * 100) : 0
+  return `${from} → ${formatBytes(job.encodedSizeBytes)}${pct > 0 ? ` (−${pct}%)` : ''}`
+}
+
+function timeLabel(job: EncodeJob): string {
+  const fmt = (iso: string) => format(new Date(iso), 'M/d HH:mm', { locale: ja })
+  if (job.completedAt) return `${fmt(job.completedAt)} 終了`
+  if (job.startedAt) return `${fmt(job.startedAt)} 開始`
+  return `${fmt(job.createdAt)} 登録`
+}
+
+function CancelJobButton({ job }: { job: EncodeJob }) {
+  const cancel = useCancelEncodeJob()
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger asChild>
+        <Button
+          variant='ghost'
+          size='sm'
+          className='h-7 gap-1 px-2 text-caption font-semibold text-muted-foreground hover:text-destructive'
+          disabled={cancel.isPending}
+          aria-label={`${job.recordingTitle ?? 'ジョブ'} をキャンセル`}
+        >
+          <X className='size-3.5' />
+          キャンセル
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>ジョブをキャンセルしますか？</AlertDialogTitle>
+          <AlertDialogDescription>
+            「{job.recordingTitle ?? job.recordingId}」のエンコードを中止します。元の録画ファイルはそのまま残ります。
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel className='text-footnote'>戻る</AlertDialogCancel>
+          <AlertDialogAction variant='destructive' className='text-footnote' onClick={() => cancel.mutate(job.id)}>
+            ジョブをキャンセル
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}
 
 function EncodeRow({ job }: { job: EncodeJob }) {
-  const isActive = job.status === 'encoding'
-  const percent = job.progress != null ? Math.round(job.progress * 100) : 0
-  const startedAt = isActive && job.startedMinutesAgo != null ? subMinutes(new Date(), job.startedMinutesAgo) : null
-  const startedLabel = startedAt ? `${format(startedAt, 'HH:mm', { locale: ja })} 開始` : null
+  const meta = STATUS_META[job.status]
+  const active = isActiveEncodeStatus(job.status)
+  const percent = Math.round(Math.min(100, Math.max(0, job.progress)))
+  const size = sizeDelta(job)
 
   return (
-    <div className='flex items-stretch border-b border-border bg-card last:border-b-0'>
-      {/* Status accent — active jobs get the primary accent, queued ones
-          get a muted stripe so the eye lands on what's actually
-          running. */}
-      <div className={cn('w-[3px] shrink-0', isActive ? 'bg-primary' : 'bg-muted-foreground/30')} />
-
-      <div className='flex min-w-0 flex-1 flex-col gap-1 px-3.5 py-3'>
-        {/* Top row: status chip + title + target codec */}
-        <div className='flex items-baseline gap-2'>
-          <span
-            className={cn(
-              'inline-flex shrink-0 items-center gap-1 rounded-sm px-1.5 py-0.5 text-caption2 font-bold uppercase tracking-[0.08em]',
-              isActive ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground'
-            )}
+    <div className='flex items-center gap-3 border-b border-border px-4 py-3 last:border-b-0'>
+      <div className='flex min-w-0 flex-1 flex-col gap-1'>
+        <div className='flex items-center gap-2'>
+          <StatusChip variant={meta.variant} dot={job.status === 'running'} size='sm' className='shrink-0'>
+            {meta.label}
+          </StatusChip>
+          <Link
+            to='/recordings/$id'
+            params={{ id: job.recordingId }}
+            className='min-w-0 flex-1 truncate text-subheadline font-semibold text-foreground hover:underline'
           >
-            {isActive ? (
-              <>
-                <span aria-hidden='true' className='inline-block size-1.5 animate-pulse rounded-full bg-primary' />
-                エンコード中
-              </>
-            ) : (
-              <>待機 #{job.queuePos}</>
-            )}
-          </span>
-          <h3 className='min-w-0 flex-1 truncate text-subheadline font-semibold text-foreground'>{job.title}</h3>
-          <span className='shrink-0 text-caption font-semibold text-muted-foreground'>{job.targetCodec}</span>
+            {job.recordingTitle ?? job.recordingId}
+          </Link>
         </div>
 
-        {/* Meta row: channel · source codec → target · size delta */}
         <p className='truncate text-footnote text-muted-foreground'>
-          {job.channel} · {job.sourceCodec} {formatMB(job.sourceSizeMB)} → {job.targetCodec}{' '}
-          {formatMB(job.targetSizeMB)}
+          {job.profileName ?? '既定プロファイル'} · {TIMING_LABELS[job.timing]}
+          {size && ` · ${size}`}
+          {job.deleteOriginal && <span className='text-amber-600 dark:text-amber-400'> · 元ファイル削除</span>}
+          {` · ${timeLabel(job)}`}
         </p>
 
-        {/* Progress */}
-        {isActive ? (
+        {active && (
           <div className='mt-1 flex items-center gap-2'>
-            <div className='h-[3px] flex-1 overflow-hidden rounded-full bg-muted'>
-              <div className='h-full rounded-full bg-primary transition-all' style={{ width: `${percent}%` }} />
+            <div
+              role='progressbar'
+              aria-label='エンコード進捗'
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent}
+              className='h-[3px] flex-1 overflow-hidden rounded-full bg-muted'
+            >
+              <div
+                className={cn(
+                  'h-full rounded-full transition-[width]',
+                  job.status === 'running' ? 'bg-primary' : 'bg-muted-foreground/40'
+                )}
+                style={{ width: `${percent}%` }}
+              />
             </div>
-            <span className='shrink-0 text-caption tabular-nums text-muted-foreground'>{percent}%</span>
-            {job.etaMinutes != null && (
-              <span className='shrink-0 text-caption text-muted-foreground'>· {etaLabel(job.etaMinutes)}</span>
-            )}
-            {startedLabel && <span className='shrink-0 text-caption text-muted-foreground'>· {startedLabel}</span>}
+            <span className='w-9 shrink-0 text-right text-caption tabular-nums text-muted-foreground'>{percent}%</span>
           </div>
-        ) : (
-          <p className='text-footnote text-muted-foreground'>キュー位置 {job.queuePos} · 前のジョブ完了後に開始</p>
+        )}
+
+        {job.status === 'failed' && job.errorReason && (
+          <p className='line-clamp-2 text-caption text-destructive' title={job.errorReason}>
+            {job.errorReason}
+          </p>
         )}
       </div>
+
+      {active && <CancelJobButton job={job} />}
     </div>
   )
 }
 
-// ─── Page ───────────────────────────────────────────────────────────────────
-
 function EncodePage() {
   const [formOpen, setFormOpen] = useState(false)
-  const [filter, setFilter] = useState<EncodeStatus>('encoding')
-  // No API yet — show the dummy queue. Swap to real data once the
-  // transcode worker lands in Phase 5.
-  const isPending = false
-  const isError = false
-  const jobs = DUMMY_JOBS
+  const [filter, setFilter] = useState<JobFilter>('active')
+  const { jobs, isPending, isError } = useEncodeQueue()
 
-  const activeCount = jobs.filter((j) => j.status === 'encoding').length
-  const waitingCount = jobs.filter((j) => j.status === 'waiting').length
-  const visibleJobs = jobs.filter((j) => j.status === filter)
+  // Live progress: `encode-job-updated` SSE events patch the job cache in place.
+  useRecordingEvents()
+
+  const counts = useMemo(() => {
+    const c: Record<JobFilter, number> = { active: 0, completed: 0, failed: 0, all: jobs.length }
+    for (const j of jobs) {
+      if (FILTER_MATCH.active(j.status)) c.active += 1
+      else if (FILTER_MATCH.completed(j.status)) c.completed += 1
+      else c.failed += 1
+    }
+    return c
+  }, [jobs])
+
+  const visibleJobs = useMemo(() => {
+    const match = FILTER_MATCH[filter]
+    // Running first, then pending, then everything else newest first.
+    const rank = (s: EncodeJobStatus) => (s === 'running' ? 0 : s === 'pending' ? 1 : 2)
+    return jobs
+      .filter((j) => match(j.status))
+      .sort((a, b) => rank(a.status) - rank(b.status) || b.createdAt.localeCompare(a.createdAt))
+  }, [jobs, filter])
 
   const tabs = [
-    { value: 'encoding' as const, label: `エンコード中 ${activeCount}` },
-    { value: 'waiting' as const, label: `待機 ${waitingCount}` }
+    { value: 'active' as const, label: `進行中 ${counts.active}` },
+    { value: 'completed' as const, label: `完了 ${counts.completed}` },
+    { value: 'failed' as const, label: `失敗・取消 ${counts.failed}` },
+    { value: 'all' as const, label: `すべて ${counts.all}` }
   ]
 
   const header = (
     <PageHeader ariaLabel='エンコードヘッダー'>
-      <div className='flex h-full w-[320px] max-w-full self-stretch'>
+      <div className='flex h-full w-[480px] max-w-full self-stretch'>
         <SegmentedFilter ariaLabel='エンコード状態' tabs={tabs} value={filter} onChange={setFilter} />
       </div>
     </PageHeader>
@@ -213,7 +218,7 @@ function EncodePage() {
         <div className='flex flex-col gap-1 p-4'>
           {Array.from({ length: 4 }).map((_, i) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: stable skeleton
-            <Skeleton key={i} className='h-[88px] w-full rounded' />
+            <Skeleton key={i} className='h-[72px] w-full rounded' />
           ))}
         </div>
       </>
@@ -241,12 +246,10 @@ function EncodePage() {
       <div className='flex-1 overflow-y-auto pb-16'>
         {visibleJobs.length === 0 ? (
           <div className='px-4 py-12'>
-            <p className='text-footnote text-muted-foreground'>
-              {filter === 'encoding' ? 'エンコード中のジョブはありません' : '待機中のジョブはありません'}
-            </p>
+            <p className='text-footnote text-muted-foreground'>{EMPTY_MESSAGES[filter]}</p>
           </div>
         ) : (
-          <div className='mx-4 mt-4 overflow-hidden rounded-[4px] border border-border'>
+          <div className='mt-2'>
             {visibleJobs.map((j) => (
               <EncodeRow key={j.id} job={j} />
             ))}

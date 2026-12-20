@@ -19,9 +19,18 @@ export interface EncodeProfile {
   isDefault: boolean
   keepOriginalResolution: boolean
   resolution: Resolution
+  /** Phase 2: delete the original media after a successful post-recording encode. */
+  deleteOriginal: boolean
   createdAt: string
   updatedAt: string
 }
+
+export type {
+  CreateEncodeJob,
+  EncodeJob,
+  EncodeJobListResponse,
+  EncodeJobStatus
+} from '@server/schemas/encode-profile.dto'
 
 export type CreateEncodeProfile = Omit<EncodeProfile, 'id' | 'createdAt' | 'updatedAt'>
 export type UpdateEncodeProfile = Partial<CreateEncodeProfile>
