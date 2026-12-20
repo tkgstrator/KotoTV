@@ -1,11 +1,18 @@
 // Atomic recording deletion (conditional DB delete + thumbnail cancel + artifact/cache cleanup)
 // and per-rule `keepLatestN` retention enforcement.
+//
+// Phase 2 ordering (encode-safe): tombstone + cancel + AWAIT every encode job of the recording
+// FIRST, then take withRecordingMediaLock (serializing with the encode swap commit), re-read the
+// fresh Recording + EncodeJob paths, delete the row (cascading the jobs) and unlink everything.
 
 import { rm } from 'node:fs/promises'
+import { ENCODE_TEMP_OUTPUT_RE } from '@server/lib/ffmpeg-encode'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
 import { RECORDING_MEDIA_EXT_RE, resolveSafeRecordingPath, resolveSafeThumbnailPath } from '@server/lib/recording-files'
+import { cancelEncodeJobsForRecordingHook } from '@server/services/encode-hooks'
 import { emitRecordingEvent } from '@server/services/recording-events'
+import { withRecordingMediaLock } from '@server/services/recording-media-lock'
 import { cancelRecordingThumbnail } from '@server/services/recording-thumbnail'
 import type { DeleteRecordingResult } from '@server/services/recording-types'
 import { streamManager } from '@server/services/stream-manager'
@@ -34,6 +41,46 @@ async function classifyFailedDelete(recordingId: string): Promise<DeleteRecordin
   return 'not_found'
 }
 
+type ArtifactPaths = { media: string[]; temps: string[] }
+
+/** Fresh DB paths of every artifact of a recording (media, temp, original, encode outputs). */
+async function readArtifactPaths(recordingId: string): Promise<ArtifactPaths> {
+  const [rec, jobs] = await Promise.all([
+    prisma.recording.findUnique({
+      where: { id: recordingId },
+      select: { filePath: true, tempFilePath: true, originalFilePath: true }
+    }),
+    prisma.encodeJob.findMany({
+      where: { recordingId },
+      select: { outputPath: true, tempOutputPath: true, pendingOriginalDeletePaths: true }
+    })
+  ])
+  const media = new Set<string>()
+  const temps = new Set<string>()
+  for (const p of [rec?.filePath, rec?.originalFilePath]) if (p) media.add(p)
+  if (rec?.tempFilePath) temps.add(rec.tempFilePath)
+  for (const job of jobs) {
+    if (job.outputPath) media.add(job.outputPath)
+    if (job.tempOutputPath) temps.add(job.tempOutputPath)
+    for (const p of job.pendingOriginalDeletePaths) media.add(p)
+  }
+  return { media: [...media], temps: [...temps] }
+}
+
+/** Resolve to safe paths strictly inside RECORDINGS_DIR (incl. `_thumb.jpg` of every media path). */
+async function resolveArtifactPaths({ media, temps }: ArtifactPaths): Promise<string[]> {
+  const resolved = await Promise.all([
+    ...media.map((p) => resolveSafeRecordingPath(p, { allowedExts: RECORDING_MEDIA_EXT_RE })),
+    ...media.map((p) => resolveSafeThumbnailPath(p)),
+    ...temps.map((p) =>
+      resolveSafeRecordingPath(p, {
+        allowedExts: ENCODE_TEMP_OUTPUT_RE.test(p) ? ENCODE_TEMP_OUTPUT_RE : TMP_MEDIA_EXT_RE
+      })
+    )
+  ])
+  return [...new Set(resolved.filter((p): p is string => p !== null))]
+}
+
 /**
  * Delete a recording row and its on-disk artifacts. The DB delete is conditional
  * (`status != recording`, and `protected = false` unless allowProtected) so a concurrent
@@ -47,43 +94,39 @@ export async function deleteRecordingRecordAndArtifacts(
   if (recording.status === 'recording') return 'in_progress'
   if (recording.protected && !allowProtected) return 'protected'
 
-  // Resolve contained paths BEFORE the row disappears (paths are only trusted while validated).
-  const [safeMediaPath, safeTmpPath] = await Promise.all([
-    recording.filePath ? resolveSafeRecordingPath(recording.filePath, { allowedExts: RECORDING_MEDIA_EXT_RE }) : null,
-    recording.tempFilePath ? resolveSafeRecordingPath(recording.tempFilePath, { allowedExts: TMP_MEDIA_EXT_RE }) : null
-  ])
+  // Never hold the media lock while waiting for an encode: the job's swap needs that lock.
+  await cancelEncodeJobsForRecordingHook(recording.id)
 
-  const res = await prisma.recording.deleteMany({
-    where: {
-      id: recording.id,
-      status: { not: 'recording' },
-      ...(allowProtected ? {} : { protected: false })
+  const outcome = await withRecordingMediaLock(recording.id, async () => {
+    // Fresh paths: an encode swap may have replaced filePath since the caller read the row.
+    const artifacts = await readArtifactPaths(recording.id)
+    const res = await prisma.recording.deleteMany({
+      where: {
+        id: recording.id,
+        status: { not: 'recording' },
+        ...(allowProtected ? {} : { protected: false })
+      }
+    })
+    if (res.count === 0) return null
+
+    // Kill any in-flight FFmpeg thumbnail job first so it cannot recreate `_thumb.jpg` after cleanup.
+    await cancelRecordingThumbnail(recording.id)
+    const paths = await resolveArtifactPaths(artifacts)
+    const results = await Promise.allSettled([
+      streamManager.invalidateRecordingCache(recording.id),
+      ...paths.map((p) => rm(p, { force: true }))
+    ])
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        delLogger.warn({ recordingId: recording.id, err: result.reason }, 'recording artifact cleanup failed')
+      }
     }
+    return paths.length
   })
-  if (res.count === 0) return classifyFailedDelete(recording.id)
-
-  // Kill any in-flight FFmpeg thumbnail job first so it cannot recreate `_thumb.jpg` after cleanup.
-  await cancelRecordingThumbnail(recording.id)
-  const safeThumbPath = safeMediaPath
-    ? await resolveSafeThumbnailPath(safeMediaPath)
-    : recording.filePath
-      ? await resolveSafeThumbnailPath(recording.filePath)
-      : null
-
-  const results = await Promise.allSettled([
-    streamManager.invalidateRecordingCache(recording.id),
-    safeMediaPath ? rm(safeMediaPath, { force: true }) : Promise.resolve(),
-    safeThumbPath ? rm(safeThumbPath, { force: true }) : Promise.resolve(),
-    safeTmpPath ? rm(safeTmpPath, { force: true }) : Promise.resolve()
-  ])
-  for (const result of results) {
-    if (result.status === 'rejected') {
-      delLogger.warn({ recordingId: recording.id, err: result.reason }, 'recording artifact cleanup failed')
-    }
-  }
+  if (outcome === null) return classifyFailedDelete(recording.id)
 
   emitRecordingEvent({ type: 'recording-deleted', recordingId: recording.id })
-  delLogger.info({ recordingId: recording.id, allowProtected }, 'recording deleted')
+  delLogger.info({ recordingId: recording.id, allowProtected, files: outcome }, 'recording deleted')
   return 'deleted'
 }
 

@@ -27,7 +27,18 @@ export const MirakcProgramSchema = z
     duration: z.number().int(),
     name: z.string().optional(),
     description: z.string().optional(),
-    genres: z.array(z.object({ lv1: z.number().int(), lv2: z.number().int() }).passthrough()).optional()
+    genres: z.array(z.object({ lv1: z.number().int(), lv2: z.number().int() }).passthrough()).optional(),
+    /* Phase 2: ARIB audio component descriptors (componentType 0x02 = dual-mono). */
+    audios: z
+      .array(
+        z
+          .object({
+            componentType: z.number().int().optional(),
+            langs: z.array(z.string()).optional()
+          })
+          .passthrough()
+      )
+      .optional()
   })
   .passthrough()
 

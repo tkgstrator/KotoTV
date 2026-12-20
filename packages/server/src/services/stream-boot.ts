@@ -5,27 +5,75 @@ import { mkdir, utimes } from 'node:fs/promises'
 import path from 'node:path'
 import { env } from '@server/lib/config'
 import { buildRecordingHlsArgs, type Codec, type HwAccel, type Quality, resolutionFor } from '@server/lib/ffmpeg'
+import { audioVariantSuffix, DEFAULT_AUDIO_SELECTION } from '@server/lib/ffmpeg-audio'
 import { logger } from '@server/lib/logger'
 import type { StreamMode } from '@server/schemas/stream.dto'
 import type { LlHlsMuxer } from '@server/services/ll-hls-muxer'
 import { mirakcClient } from '@server/services/mirakc-client'
 import type { MpegtsHub } from '@server/services/mpegts-hub'
-import { rmDir, VOD_COMPLETE_MARKER, vodCacheDirFor } from '@server/services/stream-storage'
+import type { AudioSelection } from '@server/services/recording-types'
+import {
+  parseCacheDirName,
+  rmDir,
+  serializeVodMarker,
+  VOD_COMPLETE_MARKER,
+  type VodFingerprint,
+  vodCacheDirFor,
+  vodCacheDirName
+} from '@server/services/stream-storage'
 import { startFileTranscoder, startTranscoder, type TranscoderHandle } from '@server/services/transcoder'
 
-export type SessionKey = `${string}|${'avc' | 'hevc'}|${'low' | 'mid' | 'high'}|${StreamMode}` | `recording|${string}`
+/** `<channelId>|<codec>|<quality>|<mode>[_a<i>_<m>]`, `recording|<cacheDirName>` or `chase|<cacheDirName>`. */
+export type SessionKey = `${string}|${string}`
+export type SessionKind = 'live' | 'recording' | 'chase'
 
-export function liveSessionKey(channelId: string, codec: Codec, quality: Quality, mode: StreamMode): SessionKey {
-  return `${channelId}|${codec}|${quality}|${mode}` as SessionKey
+const RECORDING_PREFIX = 'recording|'
+const CHASE_PREFIX = 'chase|'
+
+export function liveSessionKey(
+  channelId: string,
+  codec: Codec,
+  quality: Quality,
+  mode: StreamMode,
+  audio?: Partial<AudioSelection>
+): SessionKey {
+  return `${channelId}|${codec}|${quality}|${mode}${audioVariantSuffix(audio)}`
 }
 
-export function recordingSessionKey(recordingId: string): SessionKey {
-  return `recording|${recordingId}` as SessionKey
+export function recordingSessionKey(recordingId: string, audio?: Partial<AudioSelection>): SessionKey {
+  return `${RECORDING_PREFIX}${vodCacheDirName(recordingId, audio)}`
+}
+
+export function chaseSessionKey(recordingId: string, audio?: Partial<AudioSelection>): SessionKey {
+  return `${CHASE_PREFIX}${vodCacheDirName(recordingId, audio)}`
+}
+
+/** Classify a key. Every `recording|` / `chase|` check MUST go through this (chase is never live). */
+export function sessionKindOfKey(key: string): SessionKind {
+  if (key.startsWith(RECORDING_PREFIX)) return 'recording'
+  if (key.startsWith(CHASE_PREFIX)) return 'chase'
+  return 'live'
+}
+
+/** Exact cache dir name of a `recording|` / `chase|` key; null for live keys. */
+export function cacheDirNameOfKey(key: string): string | null {
+  const kind = sessionKindOfKey(key)
+  if (kind === 'live') return null
+  return key.slice(kind === 'recording' ? RECORDING_PREFIX.length : CHASE_PREFIX.length)
+}
+
+/** Recording id of a `recording|` / `chase|` key; null for live keys. */
+export function recordingIdOfKey(key: string): string | null {
+  const dirName = cacheDirNameOfKey(key)
+  return dirName === null ? null : parseCacheDirName(dirName).recordingId
 }
 
 export type Session = {
-  kind: 'live' | 'recording'
+  kind: SessionKind
   key: SessionKey
+  /** Recording id for VOD / chase sessions; null for live. */
+  recordingId: string | null
+  audio: AudioSelection
   transcodeId: string
   channelId: string
   codec: Codec
@@ -51,9 +99,11 @@ export type BootHooks = {
   /** Whether `session` is still the indexed session for its key. */
   isCurrent: (session: Session) => boolean
   teardown: (session: Session, dropLeases: boolean) => void
+  /** Session state changed without (de)registration (e.g. VOD finished): re-evaluate activity. */
+  changed?: (session: Session) => void
 }
 
-type BootDeps = {
+export type BootDeps = {
   startTranscoder: typeof startTranscoder
   startFileTranscoder: typeof startFileTranscoder
 }
@@ -64,6 +114,11 @@ let bootDeps: BootDeps = defaultBootDeps
 /** Test seam: replace the FFmpeg spawners. Pass null to restore the real ones. */
 export function _setBootDepsForTests(deps: Partial<BootDeps> | null): void {
   bootDeps = deps ? { ...defaultBootDeps, ...deps } : defaultBootDeps
+}
+
+/** Current FFmpeg spawners (stream-chase shares the test seam). */
+export function bootSpawners(): BootDeps {
+  return bootDeps
 }
 
 const bootLogger = logger.child({ module: 'stream-boot' })
@@ -83,9 +138,15 @@ export async function bootLiveSession(
   codec: Codec,
   quality: Quality,
   mode: StreamMode,
-  hooks: BootHooks
+  hooks: BootHooks,
+  audio: AudioSelection = DEFAULT_AUDIO_SELECTION
 ): Promise<Session> {
-  const key = liveSessionKey(channelId, codec, quality, mode)
+  const key = liveSessionKey(channelId, codec, quality, mode, audio)
+  const audioOpts = {
+    audioTrackIndex: audio.audioTrackIndex,
+    dualMonoMode: audio.dualMonoMode,
+    enableAacDualMono: !env.MIRAKC_MOCK_STREAM
+  }
   const transcodeId = crypto.randomUUID()
   const outputDir = path.join(env.HLS_DIR, transcodeId)
   const resolution = resolutionFor(quality)
@@ -117,7 +178,8 @@ export async function bootLiveSession(
         hwAccel,
         codec,
         quality,
-        mode
+        mode,
+        ...audioOpts
       })
     } catch (err) {
       await openResult.cancel()
@@ -134,7 +196,8 @@ export async function bootLiveSession(
         hwAccel,
         codec,
         quality,
-        mode
+        mode,
+        ...audioOpts
       })
     } catch (err) {
       if (usesDiskDir) await rmDir(outputDir)
@@ -155,6 +218,8 @@ export async function bootLiveSession(
   const session: Session = {
     kind: 'live',
     key,
+    recordingId: null,
+    audio,
     transcodeId,
     channelId,
     codec,
@@ -186,18 +251,26 @@ export async function bootLiveSession(
   return session
 }
 
-function newVodSession(recordingId: string, handle: TranscoderHandle | null, complete: boolean): Session {
+function newVodSession(
+  recordingId: string,
+  audio: AudioSelection,
+  handle: TranscoderHandle | null,
+  complete: boolean
+): Session {
   const now = Date.now()
+  const dirName = vodCacheDirName(recordingId, audio)
   return {
     kind: 'recording',
-    key: recordingSessionKey(recordingId),
-    transcodeId: recordingId,
+    key: recordingSessionKey(recordingId, audio),
+    recordingId,
+    audio,
+    transcodeId: dirName,
     channelId: recordingId,
     codec: VOD_CODEC,
     quality: VOD_QUALITY,
     mode: 'hls',
     resolution: resolutionFor(VOD_QUALITY),
-    outputDir: vodCacheDirFor(recordingId),
+    outputDir: vodCacheDirFor(dirName),
     handle,
     llHls: null,
     mpegts: null,
@@ -210,8 +283,12 @@ function newVodSession(recordingId: string, handle: TranscoderHandle | null, com
 }
 
 /** Open a zero-FFmpeg session over an already-complete persistent VOD HLS cache. */
-export async function openCachedVodSession(recordingId: string, hooks: BootHooks): Promise<Session> {
-  const session = newVodSession(recordingId, null, true)
+export async function openCachedVodSession(
+  recordingId: string,
+  hooks: BootHooks,
+  audio: AudioSelection = DEFAULT_AUDIO_SELECTION
+): Promise<Session> {
+  const session = newVodSession(recordingId, audio, null, true)
   const touchDate = new Date()
   await utimes(session.outputDir, touchDate, touchDate).catch(() => {})
   hooks.register(session)
@@ -222,13 +299,23 @@ export async function openCachedVodSession(recordingId: string, hooks: BootHooks
   return session
 }
 
-/** Start a fresh VOD HLS transcode into the persistent cache directory. */
+export type VodBootOptions = {
+  audio?: AudioSelection
+  /** Emit `-dual_mono_mode` (probed track is AAC or probe unavailable). */
+  enableAacDualMono?: boolean
+  /** Source fingerprint persisted in the JSON `.complete` marker. */
+  fingerprint?: VodFingerprint | null
+}
+
+/** Start a fresh VOD HLS transcode into the persistent cache directory of the audio variant. */
 export async function startVodTranscodeSession(
   recordingId: string,
   filePath: string,
-  hooks: BootHooks
+  hooks: BootHooks,
+  opts: VodBootOptions = {}
 ): Promise<Session> {
-  const outputDir = vodCacheDirFor(recordingId)
+  const audio = opts.audio ?? DEFAULT_AUDIO_SELECTION
+  const outputDir = vodCacheDirFor(vodCacheDirName(recordingId, audio))
   const completeMarker = path.join(outputDir, VOD_COMPLETE_MARKER)
   const hwAccel: HwAccel = env.HW_ACCEL_TYPE
 
@@ -242,12 +329,15 @@ export async function startVodTranscodeSession(
     outputDir,
     codec: VOD_CODEC,
     quality: VOD_QUALITY,
-    hwAccel
+    hwAccel,
+    audioTrackIndex: audio.audioTrackIndex,
+    dualMonoMode: audio.dualMonoMode,
+    enableAacDualMono: opts.enableAacDualMono ?? false
   })
 
   let handle: TranscoderHandle
   try {
-    handle = bootDeps.startFileTranscoder({ sessionId: recordingId, outputDir, args })
+    handle = bootDeps.startFileTranscoder({ sessionId: vodCacheDirName(recordingId, audio), outputDir, args })
   } catch (err) {
     await rmDir(outputDir)
     throw err
@@ -262,7 +352,7 @@ export async function startVodTranscodeSession(
     throw err
   }
 
-  const session = newVodSession(recordingId, handle, false)
+  const session = newVodSession(recordingId, audio, handle, false)
   hooks.register(session)
   bootLogger.info({ recordingId }, 'recording playback session ready')
 
@@ -271,12 +361,13 @@ export async function startVodTranscodeSession(
     if (!hooks.isCurrent(session)) return
 
     if (code === 0) {
-      await Bun.write(completeMarker, new Date().toISOString()).catch((err) => {
+      await Bun.write(completeMarker, serializeVodMarker(opts.fingerprint ?? null)).catch((err) => {
         bootLogger.warn({ recordingId, err }, 'failed to write VOD .complete marker')
       })
       session.isVodComplete = true
       session.handle = null
       clearIdleTimer(session)
+      hooks.changed?.(session)
       bootLogger.info({ recordingId }, 'recording VOD transcode completed and cached on disk')
       // Active viewers keep streaming; with none left, drop memory only and keep the cache on disk.
       if (session.leaseIds.size === 0) hooks.teardown(session, false)

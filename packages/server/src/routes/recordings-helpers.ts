@@ -1,12 +1,13 @@
 // Serialization, RBAC and atomic manual-schedule admission for routes/recordings.ts.
 import { env } from '@server/lib/config'
 import { prisma } from '@server/lib/prisma'
-import type { Recording, RecordingSchedule } from '@server/schemas/recording.dto'
+import type { Recording, RecordingPlayback, RecordingSchedule } from '@server/schemas/recording.dto'
 import { RecordingScheduleSchema } from '@server/schemas/recording.dto'
 import type { AuthContextValue } from '@server/services/auth-service'
 import { mirakcClient } from '@server/services/mirakc-client'
 import type { ConflictCandidate } from '@server/services/recording-types'
 import { selectNonConflictingSchedulesByTuner, toConflictCandidate } from '@server/services/tuner-conflict'
+import { emitWebhook } from '@server/services/webhook-bus'
 import { HTTPException } from 'hono/http-exception'
 
 /** Margins beyond this are treated as a custom window rather than "program + margin". */
@@ -45,7 +46,27 @@ export function serializeSchedule(row: ScheduleRow): RecordingSchedule {
   })
 }
 
-export function serializeRecording(row: {
+/** Minimal RecordingPlayback DB row shape needed for serialization (Phase 2). */
+export type PlaybackRow = {
+  recordingId: string
+  positionSec: number
+  durationSec: number | null
+  completed: boolean
+  updatedAt: Date
+}
+
+export function serializePlayback(row: PlaybackRow): RecordingPlayback {
+  return {
+    recordingId: row.recordingId,
+    positionSec: Math.max(0, row.positionSec),
+    // Normalize 0 / negative durations to null (unknown).
+    durationSec: row.durationSec !== null && row.durationSec > 0 ? row.durationSec : null,
+    completed: row.completed,
+    updatedAt: row.updatedAt.toISOString()
+  }
+}
+
+export type RecordingRow = {
   id: string
   scheduleId: string
   channelId: string
@@ -62,7 +83,19 @@ export function serializeRecording(row: {
   warningReason: string | null
   createdAt: Date
   updatedAt: Date
-}): Recording {
+  /* Phase 2 columns are optional so narrow `select`s keep compiling; they default to 0 / null. */
+  dropCount?: number
+  errorCount?: number
+  scrambleCount?: number
+  encodedProfileId?: string | null
+}
+
+/**
+ * Serialize a Recording row. `playback === undefined` omits the key (caller did not request it);
+ * `null` reports "no saved position" explicitly. Internal paths (tempFilePath, originalFilePath)
+ * are never exposed.
+ */
+export function serializeRecording(row: RecordingRow, playback?: PlaybackRow | null): Recording {
   return {
     id: row.id,
     scheduleId: row.scheduleId,
@@ -79,7 +112,12 @@ export function serializeRecording(row: {
     isPartial: row.isPartial,
     warningReason: row.warningReason,
     createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString()
+    updatedAt: row.updatedAt.toISOString(),
+    dropCount: row.dropCount ?? 0,
+    errorCount: row.errorCount ?? 0,
+    scrambleCount: row.scrambleCount ?? 0,
+    encodedProfileId: row.encodedProfileId ?? null,
+    ...(playback !== undefined ? { playback: playback ? serializePlayback(playback) : null } : {})
   }
 }
 
@@ -185,12 +223,12 @@ export async function admitManualSchedule(input: ManualScheduleInput) {
 
     const demoteIds = (await planAdmission(input)) ?? []
     try {
-      return await prisma.$transaction(async (tx) => {
+      const result = await prisma.$transaction(async (tx) => {
         const demoted = demoteIds.length
           ? await tx.recordingSchedule.updateManyAndReturn({
               where: { id: { in: demoteIds }, status: 'pending' },
               data: { status: 'failed', failureReason: 'tuner_conflict' },
-              select: { id: true }
+              select: { id: true, channelId: true, title: true, startAt: true }
             })
           : []
         if (demoted.length !== demoteIds.length) throw new AdmissionStateChangedError()
@@ -207,8 +245,10 @@ export async function admitManualSchedule(input: ManualScheduleInput) {
             ...(input.encodeProfileId !== undefined ? { encodeProfileId: input.encodeProfileId } : {})
           }
         })
-        return { row, demotedIds: demoted.map((d) => d.id) }
+        return { row, demoted }
       })
+      emitDemotionWebhook(result.demoted)
+      return { row: result.row, demotedIds: result.demoted.map((d) => d.id) }
     } catch (err) {
       if (err instanceof AdmissionStateChangedError) continue
       const code = (err as { code?: string }).code
@@ -218,6 +258,23 @@ export async function admitManualSchedule(input: ManualScheduleInput) {
     }
   }
   throw new HTTPException(409, { message: 'tuner conflict with active recording state change' })
+}
+
+/** Announce rule schedules displaced by a manual admission (after commit only). */
+function emitDemotionWebhook(demoted: Array<{ id: string; channelId: string; title: string; startAt: Date }>): void {
+  if (demoted.length === 0) return
+  emitWebhook({
+    event: 'tuner_conflict',
+    data: {
+      cause: 'manual_admission',
+      demoted: demoted.map((d) => ({
+        scheduleId: d.id,
+        channelId: d.channelId,
+        title: d.title,
+        startAt: d.startAt.toISOString()
+      }))
+    }
+  })
 }
 
 /** MIME type for a recording file served by GET /api/recordings/:id/file. */

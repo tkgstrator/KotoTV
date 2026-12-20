@@ -24,6 +24,8 @@ export const EncodeProfileSchema = z.object({
   isDefault: z.boolean(),
   keepOriginalResolution: z.boolean(),
   resolution: ResolutionSchema,
+  /* Additive (Phase 2): delete the original media after a successful post-recording encode. */
+  deleteOriginal: z.boolean(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime()
 })
@@ -43,12 +45,17 @@ export const CreateEncodeProfileSchema = EncodeProfileSchema.omit({
   qpValue: z.number().int().min(0).max(51).default(23),
   isDefault: z.boolean().default(false),
   keepOriginalResolution: z.boolean().default(true),
-  resolution: ResolutionSchema.default('hd720')
+  resolution: ResolutionSchema.default('hd720'),
+  deleteOriginal: z.boolean().default(false)
 })
 
 export const UpdateEncodeProfileSchema = CreateEncodeProfileSchema.partial()
 
-export const BenchmarkRequestSchema = CreateEncodeProfileSchema.omit({ name: true, isDefault: true }).extend({
+export const BenchmarkRequestSchema = CreateEncodeProfileSchema.omit({
+  name: true,
+  isDefault: true,
+  deleteOriginal: true
+}).extend({
   codec: z.enum(['avc', 'hevc']).default('avc'),
   profileId: z.string().uuid().optional()
 })
@@ -82,6 +89,52 @@ export const BenchmarkHistoryResponseSchema = z.object({
   items: z.array(BenchmarkLogSchema)
 })
 
+// ---------------------------------------------------------------------------
+// Post-recording encode jobs (Phase 2)
+// ---------------------------------------------------------------------------
+
+export const EncodeJobStatusSchema = z.enum(['pending', 'running', 'completed', 'failed', 'cancelled'])
+
+/* Internal paths (tempOutputPath, pendingOriginalDeletePaths) are never exposed. */
+export const EncodeJobSchema = z.object({
+  id: z.string().uuid(),
+  recordingId: z.string().uuid(),
+  recordingTitle: z.string().nullable(),
+  profileId: z.string().uuid().nullable(),
+  profileName: z.string().nullable(),
+  timing: RuleEncodeTimingSchema,
+  status: EncodeJobStatusSchema,
+  /* Percent (0..100). */
+  progress: z.number().min(0).max(100),
+  deleteOriginal: z.boolean(),
+  originalSizeBytes: z.number().nullable(),
+  encodedSizeBytes: z.number().nullable(),
+  errorReason: z.string().nullable(),
+  startedAt: z.string().datetime().nullable(),
+  completedAt: z.string().datetime().nullable(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime()
+})
+
+/* Body of POST /api/recordings/:id/encode (an empty body selects the default profile). */
+export const CreateEncodeJobSchema = z.object({
+  profileId: z.string().uuid().optional(),
+  deleteOriginal: z.boolean().optional(),
+  timing: RuleEncodeTimingSchema.optional()
+})
+
+export const EncodeJobListQuerySchema = z.object({
+  status: EncodeJobStatusSchema.optional(),
+  recordingId: z.string().uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional().default(50),
+  offset: z.coerce.number().int().min(0).optional().default(0)
+})
+
+export const EncodeJobListResponseSchema = z.object({
+  jobs: z.array(EncodeJobSchema),
+  total: z.number().int().nonnegative()
+})
+
 export type HwAccelType = z.infer<typeof HwAccelTypeSchema>
 export type RateControl = z.infer<typeof RateControlSchema>
 export type EncodeMode = z.infer<typeof EncodeModeSchema>
@@ -93,3 +146,8 @@ export type BenchmarkRequest = z.infer<typeof BenchmarkRequestSchema>
 export type BenchmarkResponse = z.infer<typeof BenchmarkResponseSchema>
 export type BenchmarkLog = z.infer<typeof BenchmarkLogSchema>
 export type BenchmarkHistoryResponse = z.infer<typeof BenchmarkHistoryResponseSchema>
+export type EncodeJobStatus = z.infer<typeof EncodeJobStatusSchema>
+export type EncodeJob = z.infer<typeof EncodeJobSchema>
+export type CreateEncodeJob = z.infer<typeof CreateEncodeJobSchema>
+export type EncodeJobListQuery = z.infer<typeof EncodeJobListQuerySchema>
+export type EncodeJobListResponse = z.infer<typeof EncodeJobListResponseSchema>

@@ -449,14 +449,14 @@ describe('scale filter: keepOriginalResolution false — scale filter per hwAcce
     expect(contains(args, '-s')).toBe(false)
   })
 
-  test('hwAccel=nvenc, resolution=hd1080 → -vf yadif=0:-1:0,scale_cuda=1920:1080 before -c:v h264_nvenc', () => {
+  test('hwAccel=nvenc, resolution=hd1080 → -vf yadif,hwupload_cuda,scale_cuda=1920:1080 before -c:v h264_nvenc', () => {
     const args = buildFfmpegArgs({
       ...BASE_OPTS,
       hwAccel: 'nvenc',
       keepOriginalResolution: false,
       resolution: 'hd1080'
     })
-    expect(flagValue(args, '-vf')).toBe('yadif=0:-1:0,scale_cuda=1920:1080')
+    expect(flagValue(args, '-vf')).toBe('yadif=0:-1:0,hwupload_cuda,scale_cuda=1920:1080')
     expect(args.indexOf('-vf')).toBeLessThan(args.indexOf('-c:v'))
     expect(flagValue(args, '-c:v')).toBe('h264_nvenc')
   })

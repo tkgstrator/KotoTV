@@ -367,9 +367,12 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
 
   test('returns at most 100 items when 150 rows are seeded', async () => {
     const now = Date.now()
-    for (let i = 0; i < 150; i++) {
-      await seedBenchmarkLog({ createdAt: new Date(now - i * 1000) })
-    }
+    // Single round trip: 150 sequential inserts can exceed the 5s test timeout on slow DB hosts.
+    const template = await seedBenchmarkLog({ createdAt: new Date(now) })
+    const { id: _id, createdAt: _createdAt, ...base } = template
+    await prisma.benchmarkLog.createMany({
+      data: Array.from({ length: 149 }, (_, i) => ({ ...base, createdAt: new Date(now - (i + 1) * 1000) }))
+    })
 
     const res = await app.request('/api/encode-profiles/benchmark/history')
 

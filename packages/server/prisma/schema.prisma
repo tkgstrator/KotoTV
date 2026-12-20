@@ -80,6 +80,14 @@ enum EncodeMode {
   advanced
 }
 
+enum EncodeJobStatus {
+  pending
+  running
+  completed
+  failed
+  cancelled
+}
+
 model EncodeProfile {
   id          String            @id @default(uuid())
   name        String            @unique
@@ -94,12 +102,16 @@ model EncodeProfile {
   isDefault              Boolean    @default(false) @map("is_default")
   keepOriginalResolution Boolean    @default(true)  @map("keep_original_resolution")
   resolution             Resolution @default(hd720)
+  /// Phase 2: delete the original media after a successful post-recording encode.
+  deleteOriginal         Boolean    @default(false) @map("delete_original")
   createdAt              DateTime   @default(now()) @map("created_at")
   updatedAt              DateTime   @updatedAt      @map("updated_at")
 
-  rules         RecordingRule[]
-  schedules     RecordingSchedule[]
-  benchmarkLogs BenchmarkLog[]
+  rules             RecordingRule[]
+  schedules         RecordingSchedule[]
+  benchmarkLogs     BenchmarkLog[]
+  encodedRecordings Recording[]
+  encodeJobs        EncodeJob[]
 
   @@index([isDefault])
   @@map("encode_profiles")
@@ -214,14 +226,86 @@ model Recording {
   warningReason String?        @map("warning_reason")
   /// Internal only: in-progress `.tmp.ts` path. Never exposed via the API.
   tempFilePath String?         @map("temp_file_path")
+  /// Cumulative MPEG-TS packet diagnostics captured inline during recording (clamped to INT32_MAX).
+  dropCount        Int     @default(0) @map("drop_count")
+  errorCount       Int     @default(0) @map("error_count")
+  scrambleCount    Int     @default(0) @map("scramble_count")
+  /// Set after a post-recording EncodeJob replaces the recording's media file.
+  encodedProfileId String? @map("encoded_profile_id")
+  /// Internal only: preserved pre-encode file path when deleteOriginal=false. Never exposed via the API.
+  originalFilePath String? @map("original_file_path")
   createdAt    DateTime        @default(now()) @map("created_at")
   updatedAt    DateTime        @updatedAt @map("updated_at")
 
-  schedule RecordingSchedule @relation(fields: [scheduleId], references: [id])
+  schedule       RecordingSchedule   @relation(fields: [scheduleId], references: [id])
+  encodedProfile EncodeProfile?      @relation(fields: [encodedProfileId], references: [id], onDelete: SetNull)
+  playbacks      RecordingPlayback[]
+  encodeJobs     EncodeJob[]
 
   @@index([status, startedAt])
   @@index([startedAt(sort: Desc)])
+  @@index([encodedProfileId])
   @@map("recordings")
+}
+
+/// Per-scope resume position / watch history (Phase 2).
+/// DB-only invariant (raw SQL, not expressible in Prisma DSL):
+///   CHECK ("scope_key" = COALESCE("user_id", '__anonymous__'))  -- recording_playbacks_scope_key_chk
+model RecordingPlayback {
+  id                String   @id @default(uuid())
+  recordingId       String   @map("recording_id")
+  userId            String?  @map("user_id")
+  /// userId when authenticated, '__anonymous__' when AUTH_MODE=disabled without a user.
+  scopeKey          String   @map("scope_key")
+  positionSec       Float    @default(0) @map("position_sec")
+  durationSec       Float?   @map("duration_sec")
+  completed         Boolean  @default(false)
+  /// Optional monotonic client timestamp (epoch ms) guarding against out-of-order PATCH delivery.
+  clientUpdatedAtMs BigInt?  @map("client_updated_at_ms")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  recording Recording @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+  user      User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([recordingId, scopeKey])
+  @@index([scopeKey, updatedAt(sort: Desc), id(sort: Desc)])
+  @@index([userId])
+  @@map("recording_playbacks")
+}
+
+/// Post-recording encode queue (Phase 2).
+/// DB-only invariant (raw SQL partial unique index, NEVER drop it in `prisma migrate dev`):
+///   encode_jobs_active_recording_id_idx ON (recording_id) WHERE status IN ('pending', 'running')
+model EncodeJob {
+  id                         String           @id @default(uuid())
+  recordingId                String           @map("recording_id")
+  profileId                  String?          @map("profile_id")
+  timing                     RuleEncodeTiming @default(immediate)
+  status                     EncodeJobStatus  @default(pending)
+  /// Percent (0..100).
+  progress                   Float            @default(0)
+  deleteOriginal             Boolean          @default(false) @map("delete_original")
+  outputPath                 String?          @map("output_path")
+  /// Internal only: in-progress temp encode path for boot crash recovery. Never exposed via the API.
+  tempOutputPath             String?          @map("temp_output_path")
+  /// Internal only: durable paths awaiting lease-safe unlink after swap (swept on drain & boot).
+  pendingOriginalDeletePaths String[]         @default([]) @map("pending_original_delete_paths")
+  originalSizeBytes          BigInt?          @map("original_size_bytes")
+  encodedSizeBytes           BigInt?          @map("encoded_size_bytes")
+  errorReason                String?          @map("error_reason")
+  startedAt                  DateTime?        @map("started_at") @db.Timestamptz
+  completedAt                DateTime?        @map("completed_at") @db.Timestamptz
+  createdAt                  DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                  DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+
+  recording Recording      @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+  profile   EncodeProfile? @relation(fields: [profileId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([recordingId])
+  @@index([profileId])
+  @@map("encode_jobs")
 }
 
 model BenchmarkLog {
@@ -272,6 +356,7 @@ model User {
   quickConnectRequests QuickConnectRequest[]
   recordingRules       RecordingRule[]
   recordingSchedules   RecordingSchedule[]
+  recordingPlaybacks   RecordingPlayback[]
 
   @@index([role])
   @@map("users")

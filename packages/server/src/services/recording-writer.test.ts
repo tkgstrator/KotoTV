@@ -275,3 +275,123 @@ describe('runRecordingStreamLoop', () => {
     expect(state.interruptedReason).toBe('disk_error')
   })
 })
+
+// ---------------------------------------------------------------------------
+// Inline TS packet stats (Phase 2)
+// ---------------------------------------------------------------------------
+
+/** 188-byte TS packets on PID 0x100 with the given continuity counters (payload differs per packet). */
+function packets(ccs: number[]): Uint8Array {
+  const out = new Uint8Array(ccs.length * 188)
+  ccs.forEach((cc, i) => {
+    out.fill(i + 1, i * 188, (i + 1) * 188)
+    out.set([0x47, 0x01, 0x00, 0x10 | (cc & 0x0f)], i * 188)
+  })
+  return out
+}
+
+/** Delivers every chunk (pull-based, unlike controller.error() which discards the queue), then fails. */
+function chunksThenError(chunks: Uint8Array[], err: Error = errno('ECONNRESET')): ReadableStream<Uint8Array> {
+  const queue = [...chunks]
+  return new ReadableStream({
+    pull(controller) {
+      const next = queue.shift()
+      if (next) controller.enqueue(next)
+      else controller.error(err)
+    }
+  })
+}
+
+/** Connection `n` (1-based) streams `conns[n - 1]` then drops; the loop is aborted once they run out. */
+function connections(state: StreamLoopState, conns: Uint8Array[][]): OpenRecordingStream {
+  let calls = 0
+  return async () => {
+    const chunks = conns[calls] ?? []
+    calls += 1
+    if (calls > conns.length) state.abortController.abort()
+    return { stream: chunksThenError(chunks), cancel: async () => {} }
+  }
+}
+
+describe('inline TS packet stats', () => {
+  test('writer scans every written chunk regardless of chunk alignment', async () => {
+    const writer = new RecordingFileWriter(fakeHandle({}).fh, 'x', 0)
+    const data = packets([0, 1, 5, 6])
+    for (const [a, b] of [
+      [0, 100],
+      [100, 500],
+      [500, 752]
+    ])
+      await writer.write(data.subarray(a, b))
+    expect(writer.getPacketStats()).toEqual({ dropCount: 3, errorCount: 0, scrambleCount: 0 })
+  })
+
+  test('reconnect: flushAndAlign188 resets sync (truncated partial packet + CC restart not counted)', async () => {
+    const writer = await RecordingFileWriter.open(path.join(dir, 'stats-reconnect.tmp.ts'), { append: false })
+    const state = loopState(60_000)
+    const partial = Buffer.concat([packets([0, 1]), packets([2]).subarray(0, 50)])
+    await runRecordingStreamLoop(
+      state,
+      writer,
+      connections(state, [[partial], [packets([7, 8])]]),
+      quietLog,
+      fastTuning
+    )
+    expect(writer.size).toBe(188 * 4)
+    expect(writer.getPacketStats()).toEqual({ dropCount: 0, errorCount: 0, scrambleCount: 0 })
+  })
+
+  test('checkpoint fires only when stats changed and settles before the loop resolves', async () => {
+    const writer = await RecordingFileWriter.open(path.join(dir, 'stats-checkpoint.tmp.ts'), { append: false })
+    const state = loopState(60_000)
+    const conns = [[packets([0, 1]), packets([2, 3]), packets([9]), packets([10])]]
+    const seen: number[] = []
+    let settled = false
+    await runRecordingStreamLoop(state, writer, connections(state, conns), quietLog, {
+      ...fastTuning,
+      checkpointIntervalMs: 0,
+      onStatsCheckpoint: async (stats) => {
+        seen.push(stats.dropCount)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        settled = true
+      }
+    })
+    // Clean chunks never checkpoint; the CC gap (3 -> 9) triggers exactly one.
+    expect(seen).toEqual([5])
+    expect(settled).toBe(true)
+  })
+
+  test('checkpoint respects the interval', async () => {
+    const writer = await RecordingFileWriter.open(path.join(dir, 'stats-interval.tmp.ts'), { append: false })
+    const state = loopState(60_000)
+    const seen: number[] = []
+    const conns = [[packets([0, 5]), packets([9])]]
+    await runRecordingStreamLoop(state, writer, connections(state, conns), quietLog, {
+      ...fastTuning,
+      checkpointIntervalMs: 60_000,
+      onStatsCheckpoint: (stats) => {
+        seen.push(stats.dropCount)
+      }
+    })
+    expect(seen).toEqual([])
+    expect(writer.getPacketStats().dropCount).toBe(7)
+  })
+
+  test('a failing checkpoint is logged and never aborts the recording', async () => {
+    const writer = await RecordingFileWriter.open(path.join(dir, 'stats-fail.tmp.ts'), { append: false })
+    const state = loopState(60_000)
+    const warnings: unknown[] = []
+    const log = { warn: (o: unknown) => warnings.push(o), error: () => {} }
+    await runRecordingStreamLoop(state, writer, connections(state, [[packets([0, 4])]]), log, {
+      ...fastTuning,
+      checkpointIntervalMs: 0,
+      onStatsCheckpoint: () => {
+        throw new Error('db down')
+      }
+    })
+    expect(state.interruptedReason).toBeNull()
+    expect(writer.getPacketStats().dropCount).toBe(3)
+    // One checkpoint failure + one reconnect warning.
+    expect(warnings.length).toBe(2)
+  })
+})

@@ -5,6 +5,7 @@ import { env } from '@server/lib/config'
 import { logger as pinoLogger } from '@server/lib/logger'
 import authRoute from '@server/routes/auth'
 import channelsRoute from '@server/routes/channels'
+import { encodeJobsRoute } from '@server/routes/encode-jobs'
 import encodeProfilesRoute from '@server/routes/encode-profiles'
 import programsRoute from '@server/routes/programs'
 import recordingRulesRoute from '@server/routes/recording-rules'
@@ -55,6 +56,7 @@ const apiApp = new Hono<{ Variables: AuthVariables }>()
   .route('/api/recordings', recordingsRoute)
   .route('/api/recording-rules', recordingRulesRoute)
   .route('/api/encode-profiles', encodeProfilesRoute)
+  .route('/api/encode-jobs', encodeJobsRoute)
   .all('/api/*', (c) => {
     return c.json(
       { error: { code: 'NOT_FOUND', message: 'API endpoint not found' }, requestId: c.get('requestId') },

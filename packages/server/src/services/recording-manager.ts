@@ -5,8 +5,13 @@
 
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
+import { notifyEncodeActivityChanged } from '@server/services/encode-hooks'
 import { emitRecordingEvent } from '@server/services/recording-events'
-import { acquireRecordingManagerLock, releaseRecordingManagerLock } from '@server/services/recording-lock'
+import {
+  acquireRecordingManagerLock,
+  isLeaderLockHeld,
+  releaseRecordingManagerLock
+} from '@server/services/recording-lock'
 import {
   MIN_CATCHUP_REMAINING_MS,
   type ResumeTarget,
@@ -76,9 +81,12 @@ export function startRecordingManager(): Promise<void> {
   rmgrLogger.info('recording manager starting')
   startPromise = (async () => {
     try {
-      await acquireRecordingManagerLock(() => {
-        void stopRecordingManager().finally(() => process.exit(1))
-      })
+      // Lock loss: writers are suspended (no finalise / rename / DB completion) IN PARALLEL with the other
+      // leader stop hooks under one bounded timeout, then the process exits (fail closed).
+      await acquireRecordingManagerLock(
+        () => process.exit(1),
+        () => stopRecordingManager({ releaseLock: false, suspendAll: true })
+      )
     } catch (err) {
       managerStopped = true
       startPromise = null
@@ -93,7 +101,7 @@ export function startRecordingManager(): Promise<void> {
     } finally {
       markReady()
     }
-    if (managerStopped) return
+    if (managerStopped || !isLeaderLockHeld()) return
     await loadAndScheduleAll()
     if (managerStopped) return
     // Strictly after the temp-file sweep in recovery so the two never race.
@@ -118,8 +126,12 @@ export function waitForRecordingRecovery(): Promise<void> {
 /**
  * Graceful shutdown: still-on-air recordings are suspended (flushed + datasynced, DB left at
  * 'recording' so the next start resumes appending); recordings with < 60s left are finalised.
+ * Pass `{ releaseLock: false }` when other leader subsystems are still draining; the caller then
+ * releases the advisory lock strictly last via `releaseRecordingManagerLock()`. `suspendAll` (lock loss)
+ * suspends every recording so no finalisation is committed by a process that is no longer the leader.
  */
-export async function stopRecordingManager(): Promise<void> {
+export async function stopRecordingManager(opts: { releaseLock?: boolean; suspendAll?: boolean } = {}): Promise<void> {
+  const { releaseLock = true, suspendAll = false } = opts
   managerStopped = true
   markThumbnailServiceStopping()
   if (pollTimer !== null) clearInterval(pollTimer)
@@ -133,13 +145,13 @@ export async function stopRecordingManager(): Promise<void> {
 
   const now = Date.now()
   const stops = [...activeRecordings.values()].map((active) =>
-    active.endAtMs - now >= MIN_CATCHUP_REMAINING_MS
+    suspendAll || active.endAtMs - now >= MIN_CATCHUP_REMAINING_MS
       ? stopRecording(active, 'server_suspend', null)
       : stopRecording(active, 'end_reached', 'server_shutdown')
   )
   await Promise.allSettled(stops)
   await stopThumbnailService()
-  await releaseRecordingManagerLock()
+  if (releaseLock) await releaseRecordingManagerLock()
   startPromise = null
   rmgrLogger.info('recording manager stopped')
 }
@@ -165,6 +177,19 @@ export function isRecordingActive(scheduleId: string): boolean {
 }
 
 export const isActiveRecording = isRecordingActive
+
+/** True while an in-memory recording session writes to the Recording row `recordingId`. */
+export function isRecordingActiveByRecordingId(recordingId: string): boolean {
+  for (const active of activeRecordings.values()) {
+    if (active.recordingId === recordingId) return true
+  }
+  return false
+}
+
+/** Number of in-memory recording sessions (encode idle gating). */
+export function activeRecordingCount(): number {
+  return activeRecordings.size
+}
 
 /** Move an active recording's deadline (EPG overrun). Never re-arms a timer after abort/stop. */
 export function extendActiveRecording(scheduleId: string, nextEndAt: Date, nextTitle?: string): ExtendRecordingResult {
@@ -195,6 +220,7 @@ export async function stopActiveRecording(scheduleId: string, reason = 'user_sto
 
 async function loadAndScheduleAll(): Promise<void> {
   await recoveryReady
+  if (managerStopped || !isLeaderLockHeld()) return
   const now = Date.now()
   let schedules: SchedulableRecord[]
   try {
@@ -261,7 +287,7 @@ function launch(active: ActiveRecording, resume: ResumeInfo | null): void {
 }
 
 async function fireRecording(schedule: SchedulableRecord): Promise<void> {
-  if (managerStopped || activeRecordings.has(schedule.id)) return
+  if (managerStopped || !isLeaderLockHeld() || activeRecordings.has(schedule.id)) return
   let claimed: (SchedulableRecord & { startAt: Date }) | undefined
   const claimNow = new Date()
   const dueCutoff = new Date(claimNow.getTime() + 5_000)
@@ -280,8 +306,9 @@ async function fireRecording(schedule: SchedulableRecord): Promise<void> {
     rmgrLogger.info({ scheduleId: schedule.id }, 'schedule no longer pending — skipping recording')
     return
   }
-  if (managerStopped || activeRecordings.has(claimed.id)) {
-    if (managerStopped) {
+  const fenced = managerStopped || !isLeaderLockHeld() // stopped / lost leadership during the claim CAS
+  if (fenced || activeRecordings.has(claimed.id)) {
+    if (fenced) {
       await prisma.recordingSchedule
         .updateMany({ where: { id: claimed.id, status: 'recording' }, data: { status: 'pending' } })
         .catch(() => {})
@@ -298,13 +325,14 @@ async function fireRecording(schedule: SchedulableRecord): Promise<void> {
   })
   activeRecordings.set(claimed.id, active)
   emitRecordingEvent({ type: 'schedule-updated', scheduleId: claimed.id, status: 'recording' })
+  notifyEncodeActivityChanged()
   launch(active, null)
 }
 
 /** Called by crash recovery for still-on-air broadcasts; registers synchronously, then appends. */
 function resumeRecording(target: ResumeTarget): void {
   const { schedule, recording } = target
-  if (activeRecordings.has(schedule.id)) return
+  if (managerStopped || !isLeaderLockHeld() || activeRecordings.has(schedule.id)) return
   const active = createActive(schedule, {
     startedAt: recording.startedAt,
     startedLate: false,
@@ -312,6 +340,7 @@ function resumeRecording(target: ResumeTarget): void {
     recordingId: recording.id
   })
   activeRecordings.set(schedule.id, active)
+  notifyEncodeActivityChanged()
   rmgrLogger.info({ scheduleId: schedule.id, recordingId: recording.id }, 'resuming recording after restart')
   launch(active, { recordingId: recording.id, tmpPath: recording.tempFilePath })
 }
@@ -348,13 +377,17 @@ function finaliseRecording(active: ActiveRecording): Promise<void> {
     })
       .catch((err) => rmgrLogger.error({ scheduleId: active.scheduleId, err }, 'failed to finalise recording'))
       .finally(() => {
-        if (activeRecordings.get(active.scheduleId) === active) activeRecordings.delete(active.scheduleId)
+        if (activeRecordings.get(active.scheduleId) === active) {
+          activeRecordings.delete(active.scheduleId)
+          notifyEncodeActivityChanged()
+        }
       })
   }
   return active.finalisePromise
 }
 
 async function markScheduleFailed(scheduleId: string, reason: string): Promise<void> {
+  if (!isLeaderLockHeld()) return
   try {
     const res = await prisma.recordingSchedule.updateMany({
       where: { id: scheduleId, status: 'pending' },

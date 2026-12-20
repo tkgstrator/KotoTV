@@ -4,9 +4,10 @@ import { prisma } from '@server/lib/prisma'
 import { mirakcClient } from '@server/services/mirakc-client'
 import { emitRecordingEvent } from '@server/services/recording-events'
 import { cancelScheduleTimer, resyncScheduleTimer } from '@server/services/recording-manager'
-import type { ConflictCandidate, ConflictResolutionResult } from '@server/services/recording-types'
+import type { ConflictCandidate, ConflictResolutionResult, WebhookEventDataMap } from '@server/services/recording-types'
 import { type CompiledRule, compileRule, matches, ruleScheduleWindow } from '@server/services/rule-filter'
 import { selectNonConflictingSchedulesByTuner, toConflictCandidate } from '@server/services/tuner-conflict'
+import { emitWebhook } from '@server/services/webhook-bus'
 
 const rcLogger = logger.child({ module: 'schedule-conflicts' })
 
@@ -97,8 +98,11 @@ async function revalidateConflictLosers(
  * Demote lower-ranked pending schedules that no longer fit the physical tuner pool, and promote
  * revalidated `failed(tuner_conflict)` schedules into freed capacity. When mirakc's tuner
  * inventory is unavailable, nothing is changed. MUST only be called while holding the lock.
+ * Newly demoted schedules are announced via the `tuner_conflict` webhook with the given `cause`.
  */
-export async function resolveConflictsUnlocked(): Promise<ConflictResolutionResult> {
+export async function resolveConflictsUnlocked(
+  cause: WebhookEventDataMap['tuner_conflict']['cause'] = 'rule_matcher'
+): Promise<ConflictResolutionResult> {
   const inv = await mirakcClient.getTunerInventory()
   if (!inv) {
     rcLogger.warn('tuner inventory unavailable; skipping conflict resolution (existing schedules preserved)')
@@ -127,6 +131,19 @@ export async function resolveConflictsUnlocked(): Promise<ConflictResolutionResu
   for (const { id } of demoted) {
     cancelScheduleTimer(id)
     emitRecordingEvent({ type: 'schedule-updated', scheduleId: id, status: 'failed' })
+  }
+  if (demoted.length > 0) {
+    const activeById = new Map(active.map((s) => [s.id, s]))
+    emitWebhook({
+      event: 'tuner_conflict',
+      data: {
+        cause,
+        demoted: demoted.flatMap(({ id }) => {
+          const s = activeById.get(id)
+          return s ? [{ scheduleId: id, channelId: s.channelId, title: s.title, startAt: s.startAt.toISOString() }] : []
+        })
+      }
+    })
   }
 
   const reactivatedIds: string[] = []

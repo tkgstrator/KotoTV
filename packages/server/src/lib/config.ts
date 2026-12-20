@@ -6,6 +6,24 @@ const BooleanEnvSchema = z
   .default('false')
   .transform((v) => v === 'true' || v === '1')
 
+/** Like BooleanEnvSchema but defaults to true; only an explicit 'false' / '0' disables. */
+const BooleanEnvTrueDefaultSchema = z
+  .enum(['true', 'false', '1', '0', ''])
+  .optional()
+  .default('true')
+  .transform((v) => v !== 'false' && v !== '0')
+
+/** Webhook event catalog (Phase 2). Kept here so config parsing can validate WEBHOOK_EVENTS. */
+export const WEBHOOK_EVENT_NAMES = [
+  'recording_started',
+  'recording_completed',
+  'recording_failed',
+  'tuner_conflict',
+  'disk_low',
+  'encode_completed',
+  'encode_failed'
+] as const
+
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(11575),
@@ -67,7 +85,28 @@ const EnvSchema = z.object({
    * TRUST_PROXY=true, X-Forwarded-For is honoured only if the socket peer matches one of them. */
   TRUSTED_PROXY_CIDRS: z.string().default(''),
   SESSION_TTL_DAYS: z.coerce.number().int().min(1).max(365).default(30),
-  QUICK_CONNECT_TTL_SEC: z.coerce.number().int().min(60).max(900).default(300)
+  QUICK_CONNECT_TTL_SEC: z.coerce.number().int().min(60).max(900).default(300),
+  /* ── Phase 2 ── */
+  /* Cumulative MPEG-TS drop count at/above which a completed recording gets warningReason 'ts_drops'. */
+  TS_DROP_WARNING_THRESHOLD: z.coerce.number().int().min(1).max(1_000_000).default(100),
+  /* Subscribe to mirakc GET /events (SSE) for real-time EPG updates. Always skipped with MIRAKC_MOCK_STREAM. */
+  MIRAKC_SSE_ENABLED: BooleanEnvTrueDefaultSchema,
+  /* Comma-separated webhook endpoint URLs (Discord / Slack / generic JSON). Empty disables webhooks. */
+  WEBHOOK_URLS: z.string().default(''),
+  /* Comma-separated webhook event allowlist, or '*' for every event. */
+  WEBHOOK_EVENTS: z.string().default('*'),
+  /* Per-request webhook HTTP timeout (ms). */
+  WEBHOOK_TIMEOUT_MS: z.coerce.number().int().min(1000).max(30_000).default(5000),
+  /* Opt-in: allow RFC1918 / loopback / ULA / CGNAT webhook targets. Link-local & cloud metadata stay blocked. */
+  WEBHOOK_ALLOW_PRIVATE_NETWORKS: BooleanEnvSchema,
+  /* Maximum simultaneous post-recording encode jobs. */
+  ENCODE_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(1),
+  /* Server-wide default: delete the original after a successful encode (OR-ed with the profile flag). */
+  ENCODE_DELETE_ORIGINAL: BooleanEnvSchema,
+  /* Tick interval (ms) to re-evaluate 'idle' timing encode jobs. */
+  ENCODE_IDLE_POLL_MS: z.coerce.number().int().min(1000).max(300_000).default(15_000),
+  /* Extra free space (MiB) above RECORDING_MIN_FREE_MB required to start/keep chase playback. */
+  CHASE_FREE_MARGIN_MB: z.coerce.number().int().min(0).max(100_000).default(256)
 })
 
 const result = EnvSchema.safeParse(Bun.env)
@@ -83,3 +122,26 @@ export const env = result.data
 export const trustedProxyCidrs: readonly string[] = env.TRUSTED_PROXY_CIDRS.split(',')
   .map((entry) => entry.trim())
   .filter((entry) => entry.length > 0)
+
+/** `env.WEBHOOK_URLS` parsed into trimmed, non-empty endpoint URLs (validated later by the notifier). */
+export const webhookUrls: readonly string[] = env.WEBHOOK_URLS.split(',')
+  .map((entry) => entry.trim())
+  .filter((entry) => entry.length > 0)
+
+type KnownWebhookEvent = (typeof WEBHOOK_EVENT_NAMES)[number]
+
+function parseWebhookEvents(raw: string): ReadonlySet<KnownWebhookEvent> | '*' {
+  const names = raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+  if (names.length === 0 || names.includes('*')) return '*'
+  const known = new Set<string>(WEBHOOK_EVENT_NAMES)
+  const unknown = names.filter((n) => !known.has(n))
+  // config.ts cannot import the pino logger (logger depends on env), so warn via console once at startup.
+  if (unknown.length > 0) console.warn(`[config] WEBHOOK_EVENTS contains unknown event names: ${unknown.join(', ')}`)
+  return new Set(names.filter((n): n is KnownWebhookEvent => known.has(n)))
+}
+
+/** `env.WEBHOOK_EVENTS` parsed into an allowlist (unknown names dropped with a startup warning), or '*'. */
+export const webhookEvents: ReadonlySet<KnownWebhookEvent> | '*' = parseWebhookEvents(env.WEBHOOK_EVENTS)

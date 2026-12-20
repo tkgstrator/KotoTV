@@ -2,8 +2,8 @@ import path from 'node:path'
 import { zValidator } from '@hono/zod-validator'
 import type { AuthVariables } from '@server/lib/auth-middleware'
 import { logger } from '@server/lib/logger'
-import { prisma } from '@server/lib/prisma'
-import { buildFileResponse, resolveSafeRecordingPath } from '@server/lib/recording-files'
+import { buildFileResponse } from '@server/lib/recording-files'
+import { handleStartRecordingStream } from '@server/routes/streams-recording'
 import {
   StartStreamRequestSchema,
   type StartStreamResponse,
@@ -46,7 +46,7 @@ const streamsRoute = new Hono<{ Variables: AuthVariables }>()
     zValidator('json', StartStreamRequestSchema),
     async (c) => {
       const { channelId } = c.req.valid('param')
-      const { codec, quality, mode } = c.req.valid('json')
+      const { codec, quality, mode, audioTrackIndex, dualMonoMode } = c.req.valid('json')
       const auth = c.get('auth')
 
       try {
@@ -62,7 +62,9 @@ const streamsRoute = new Hono<{ Variables: AuthVariables }>()
             userId: auth?.user.id ?? null,
             authSessionId: auth?.session.id ?? null
           },
-          mode
+          mode,
+          // Live audio selection is best-effort (`-map 0:a:N?`): no probe, no extra tuner.
+          { audioTrackIndex, dualMonoMode }
         )
 
         const body = {
@@ -94,54 +96,10 @@ const streamsRoute = new Hono<{ Variables: AuthVariables }>()
       }
     }
   )
-  .post('/recording/:recordingId', zValidator('param', StartRecordingStreamParamSchema), async (c) => {
-    const { recordingId } = c.req.valid('param')
-    const auth = c.get('auth')
-
-    const row = await prisma.recording.findUnique({ where: { id: recordingId } })
-    if (!row) {
-      return c.json({ error: { code: 'RECORDING_NOT_FOUND', message: 'recording not found' } }, 404)
-    }
-    if (!row.filePath) {
-      return c.json({ error: { code: 'RECORDING_FILE_MISSING', message: 'recording file is not available' } }, 422)
-    }
-
-    const safePath = await resolveSafeRecordingPath(row.filePath)
-    if (!safePath) {
-      routeLogger.warn({ recordingId }, 'recording file missing or outside RECORDINGS_DIR')
-      return c.json({ error: { code: 'RECORDING_FILE_NOT_FOUND', message: 'recording file not found on disk' } }, 404)
-    }
-
-    try {
-      const { sessionId, playlistUrl } = await streamManager.acquireRecording(recordingId, safePath, {
-        userId: auth?.user.id ?? null,
-        authSessionId: auth?.session.id ?? null
-      })
-
-      const body = {
-        sessionId,
-        playlistUrl
-      } satisfies StartStreamResponse
-
-      StartStreamResponseSchema.parse(body)
-
-      return c.json(body, 201)
-    } catch (err) {
-      const raw = err instanceof Error ? err.message : ''
-      if (raw === 'max_vod_sessions_reached') {
-        routeLogger.warn({ recordingId }, 'maximum concurrent VOD transcodes reached')
-        return c.json(
-          { error: { code: 'STREAM_START_FAILED', message: 'maximum concurrent recording playbacks reached' } },
-          503,
-          { 'Retry-After': '5' }
-        )
-      }
-      routeLogger.error({ recordingId, err }, 'failed to start recording stream')
-      return c.json({ error: { code: 'STREAM_START_FAILED', message: 'failed to start recording stream' } }, 503, {
-        'Retry-After': '2'
-      })
-    }
-  })
+  // Body is optional (bodyless Apple clients); parsed + validated inside the handler.
+  .post('/recording/:recordingId', zValidator('param', StartRecordingStreamParamSchema), (c) =>
+    handleStartRecordingStream(c, c.req.valid('param').recordingId)
+  )
   .delete('/:sessionId', zValidator('param', SessionParamSchema), (c) => {
     const { sessionId } = c.req.valid('param')
     const auth = c.get('auth')

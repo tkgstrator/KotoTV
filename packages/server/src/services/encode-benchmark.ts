@@ -5,6 +5,7 @@
 import { type BenchmarkArgsOptions, buildBenchmarkArgs } from '@server/lib/ffmpeg'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
+import { notifyEncodeActivityChanged } from '@server/services/encode-hooks'
 
 export type BenchmarkResult = {
   ok: boolean
@@ -68,7 +69,11 @@ export async function benchmarkProfile(
   if (running !== null) throw new Error('benchmark_busy')
   running = runOnce(opts, overrides?.timeoutMs ?? DEFAULT_BENCH_TIMEOUT_MS).finally(() => {
     running = null
+    // Benchmark end frees the encoder: let the encode queue resume idle jobs.
+    notifyEncodeActivityChanged()
   })
+  // Benchmark start makes the server busy: let the encode queue preempt `idle` jobs.
+  notifyEncodeActivityChanged()
   return running
 }
 

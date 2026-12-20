@@ -1,32 +1,59 @@
-// Stream manager public API: live/VOD acquisition with single-flight coalescing, lease
-// release/revocation and revocation-safe revival of expired VOD leases.
-// State and watchdog live in stream-state.ts, FFmpeg boot in stream-boot.ts, disk in stream-storage.ts.
+// Stream manager public API: live/VOD/chase acquisition with single-flight coalescing, lease
+// release/revocation, revocation-safe revival of expired VOD leases and barrier-guarded invalidation.
+// State and watchdog live in stream-state.ts, FFmpeg boot in stream-boot.ts, chase in stream-chase.ts,
+// per-recording barrier in stream-lifecycle.ts, scoped admission fences in stream-admission.ts, disk in
+// stream-storage.ts.
 
 import path from 'node:path'
 import { env } from '@server/lib/config'
 import { type Codec, QUALITY_PRESETS, type Quality } from '@server/lib/ffmpeg'
+import { DEFAULT_AUDIO_SELECTION } from '@server/lib/ffmpeg-audio'
 import type { StreamInfo, StreamMode } from '@server/schemas/stream.dto'
+import { invalidateProbeCache } from '@server/services/media-probe'
 import { assertValidChannelId } from '@server/services/mirakc-client'
+import type { AudioSelection } from '@server/services/recording-types'
+import {
+  type AdmissionCheck,
+  admissionGuard,
+  assertAdmission,
+  bumpOwnerGeneration,
+  bumpRecordingGeneration,
+  recordingGeneration,
+  retireIfUnleased,
+  shutdownAllSessions
+} from '@server/services/stream-admission'
 import {
   bootLiveSession,
   liveSessionKey,
   openCachedVodSession,
+  recordingIdOfKey,
   recordingSessionKey,
   type Session,
   type SessionKey,
   startVodTranscodeSession
 } from '@server/services/stream-boot'
+import { acquireChaseSession, type ChaseOptions, killAllChaseSessions } from '@server/services/stream-chase'
+import { registerStreamHooks } from '@server/services/stream-hooks'
+import {
+  _resetStreamLifecycleForTests,
+  hasActiveRecordingLeases,
+  invalidateIfIdleUnderBarrier,
+  onRecordingLeasesDrained,
+  waitForRecordingBarrier,
+  withRecordingBarrier
+} from '@server/services/stream-lifecycle'
 import {
   _resetRevivalDepsForTests,
   _setRevivalDepsForTests,
-  isRevivalAuthValid,
-  lookupRevivalPath
+  resolveOrReviveSessionHandle as resolveOrRevive
 } from '@server/services/stream-revival'
 import {
   activeLiveSessionCount,
   activeVodTranscodeCount,
+  admission,
   bootHooks,
   byKey,
+  clearPendingTranscode,
   detachLease,
   expiredVodLeases,
   getSessionHandle,
@@ -35,56 +62,90 @@ import {
   killSession,
   type LeaseOwner,
   leases,
-  onSessionDrained,
+  markPendingTranscode,
   pending,
   pendingRevivals,
   pendingTranscodeKeys,
-  protectedRecordingIds,
+  protectedCacheDirNames,
   purgeExpiredVodLeases,
-  revocation,
+  revivalRecordingIds,
   type SessionHandle,
-  startWatchdog,
-  stateLogger,
-  stopWatchdog,
+  signalActivity,
   watchdogScan
 } from '@server/services/stream-state'
 import {
   cleanOrphanSessions as cleanOrphanDirs,
+  computeVodFingerprint,
   evictVodCacheIfNeeded,
   isVodCacheComplete,
-  rmDir,
-  stopSizeMonitor,
-  vodCacheDirFor
+  removeAllVodCacheVariants,
+  setChaseLowDiskHandler,
+  vodCacheDirName
 } from '@server/services/stream-storage'
 
 export type { LeaseOwner, SessionHandle }
+
+/** VOD / chase audio options resolved by the route (probe-validated) + its captured `expectedGen`. */
+export type RecordingAudioOptions = ChaseOptions
+type LeaseResult = { sessionId: string; playlistUrl: string; mode: StreamMode }
+
+/** Bound on waiting for in-flight boots during shutdown; later finishers are killed on registration. */
+const SHUTDOWN_DRAIN_MS = 5_000
 
 // ---------------------------------------------------------------------------
 // VOD acquisition
 // ---------------------------------------------------------------------------
 
-async function bootVodSession(recordingId: string, filePath: string, key: SessionKey): Promise<Session> {
-  // Completed disk-cache hits never consume a transcode slot.
-  if (await isVodCacheComplete(recordingId)) return openCachedVodSession(recordingId, bootHooks)
+async function bootVodSession(
+  recordingId: string,
+  filePath: string,
+  key: SessionKey,
+  opts: RecordingAudioOptions,
+  bootGen: number
+): Promise<Session> {
+  // The source is only trusted while the recording's generation is unchanged (encode swap / delete).
+  const assertSource = () => {
+    if (recordingGeneration(recordingId) !== bootGen) throw new Error('recording_invalidated')
+  }
+  const audio = opts.audio ?? DEFAULT_AUDIO_SELECTION
+  const dirName = vodCacheDirName(recordingId, audio)
+  const fingerprint = await computeVodFingerprint(filePath)
+  const cacheHit = await isVodCacheComplete(dirName, fingerprint)
+  assertSource()
+  // Completed disk-cache hits (matching the current source) never consume a transcode slot.
+  if (cacheHit) return openCachedVodSession(recordingId, bootHooks, audio)
   if (activeVodTranscodeCount() >= env.MAX_VOD_SESSIONS) throw new Error('max_vod_sessions_reached')
-  pendingTranscodeKeys.add(key)
+  markPendingTranscode(key)
   try {
-    await evictVodCacheIfNeeded((id) => protectedRecordingIds().has(id))
-    return await startVodTranscodeSession(recordingId, filePath, bootHooks)
+    await evictVodCacheIfNeeded((name) => protectedCacheDirNames().has(name))
+    assertSource() // last check before FFmpeg is spawned
+    return await startVodTranscodeSession(recordingId, filePath, bootHooks, {
+      audio,
+      enableAacDualMono: opts.enableAacDualMono ?? false,
+      fingerprint
+    })
   } finally {
-    pendingTranscodeKeys.delete(key)
+    clearPendingTranscode(key)
   }
 }
 
-/** Join or boot the VOD session. `pending` is set synchronously, before the first await in the boot. */
-async function acquireRecordingSession(recordingId: string, filePath: string): Promise<Session> {
-  const key = recordingSessionKey(recordingId)
+/** Join or boot the VOD session. `pending` is set synchronously after the (non-yielding) barrier check. */
+async function acquireRecordingSession(
+  recordingId: string,
+  filePath: string,
+  opts: RecordingAudioOptions,
+  check: AdmissionCheck
+): Promise<Session> {
+  const key = recordingSessionKey(recordingId, opts.audio)
+  const wait = waitForRecordingBarrier(recordingId)
+  if (wait) await wait
+  assertAdmission(check)
   const existing = byKey.get(key)
   if (existing) return existing
   const inFlight = pending.get(key)
   if (inFlight) return inFlight
 
-  const bootPromise = bootVodSession(recordingId, filePath, key)
+  const bootPromise = bootVodSession(recordingId, filePath, key, opts, recordingGeneration(recordingId))
   pending.set(key, bootPromise)
   try {
     return await bootPromise
@@ -94,71 +155,42 @@ async function acquireRecordingSession(recordingId: string, filePath: string): P
 }
 
 /** Acquire the VOD session and lease it, retrying once if it was torn down in between (unless revoked). */
-async function leaseRecordingSession(recordingId: string, filePath: string, owner?: LeaseOwner) {
-  const gen = revocation.gen
+async function leaseRecordingSession(
+  recordingId: string,
+  filePath: string,
+  owner: LeaseOwner | undefined,
+  opts: RecordingAudioOptions
+): Promise<LeaseResult> {
+  // Scoped fence: only invalidating THIS recording or revoking THIS owner fails the admission.
+  const check = admissionGuard(recordingId, owner, opts.expectedGen)
   for (let attempt = 0; attempt < 2; attempt++) {
-    const session = await acquireRecordingSession(recordingId, filePath)
-    if (revocation.gen !== gen) break
+    const session = await acquireRecordingSession(recordingId, filePath, opts, check)
+    const failure = check()
+    if (failure) {
+      retireIfUnleased(session)
+      throw new Error(failure)
+    }
     if (byKey.get(session.key) === session) return issueLease(session, owner)
   }
   throw new Error('recording_invalidated')
 }
 
 // ---------------------------------------------------------------------------
-// Revival of expired VOD leases
+// Invalidation (deleted / re-encoded recordings)
 // ---------------------------------------------------------------------------
 
-async function reviveLease(leaseId: string): Promise<SessionHandle | null> {
-  const gen = revocation.gen
-  const entry = expiredVodLeases.get(leaseId)
-  if (!entry || Date.now() > entry.revivableUntil) {
-    expiredVodLeases.delete(leaseId)
-    return null
-  }
-  const revoked = () => revocation.gen !== gen || !expiredVodLeases.has(leaseId)
-
-  if (!(await isRevivalAuthValid(entry))) {
-    expiredVodLeases.delete(leaseId)
-    return null
-  }
-  const safePath = await lookupRevivalPath(entry.recordingId)
-  if (!safePath) {
-    expiredVodLeases.delete(leaseId)
-    return null
-  }
-  if (revoked()) return null
-
-  let session: Session
-  try {
-    session = await acquireRecordingSession(entry.recordingId, safePath)
-  } catch (err) {
-    stateLogger.warn({ leaseId, recordingId: entry.recordingId, err }, 'VOD lease revival failed')
-    return null
-  }
-  if (revoked() || Date.now() > entry.revivableUntil || byKey.get(session.key) !== session) {
-    if (Date.now() > entry.revivableUntil) expiredVodLeases.delete(leaseId)
-    onSessionDrained(session)
-    return null
-  }
-
-  // Bind synchronously after the final revocation check so nothing can interleave.
-  issueLease(session, { userId: entry.userId, authSessionId: entry.authSessionId }, leaseId)
-  expiredVodLeases.delete(leaseId)
-  startWatchdog()
-  stateLogger.info({ leaseId, recordingId: entry.recordingId }, 'revived expired VOD lease')
-  return getSessionHandle(leaseId)
-}
-
-function resolveOrReviveSessionHandle(leaseId: string): Promise<SessionHandle | null> {
-  const active = getSessionHandle(leaseId)
-  if (active) return Promise.resolve(active)
-  const inFlight = pendingRevivals.get(leaseId)
-  if (inFlight) return inFlight
-  const revival = reviveLease(leaseId).finally(() => {
-    pendingRevivals.delete(leaseId)
-  })
-  pendingRevivals.set(leaseId, revival)
-  return revival
+/** Kill every VOD + chase session of the recording (all variants) and remove all cache variants. */
+async function invalidateUnlocked(recordingId: string): Promise<void> {
+  bumpRecordingGeneration(recordingId)
+  purgeExpiredVodLeases((e) => e.recordingId === recordingId)
+  const owns = (key: string) => recordingIdOfKey(key) === recordingId
+  await Promise.all([...pending.entries()].filter(([k]) => owns(k)).map(([, p]) => p.catch(() => {})))
+  await Promise.all([...byKey.values()].filter((s) => owns(s.key)).map((s) => killSession(s, true)))
+  for (const lease of [...leases.values()]) if (owns(lease.key)) leases.delete(lease.leaseId)
+  purgeExpiredVodLeases((e) => e.recordingId === recordingId)
+  bumpRecordingGeneration(recordingId)
+  await removeAllVodCacheVariants(recordingId)
+  invalidateProbeCache(recordingId)
 }
 
 // ---------------------------------------------------------------------------
@@ -168,16 +200,21 @@ function resolveOrReviveSessionHandle(leaseId: string): Promise<SessionHandle | 
 export const streamManager = {
   cleanOrphanSessions: () => cleanOrphanDirs(new Set([...byKey.values()].map((s) => path.basename(s.outputDir)))),
 
+  /** Recording invalidation generation; routes capture it BEFORE DB lookup and pass it as `expectedGen`. */
+  recordingGeneration,
+
   /** Acquire (or join) a live transcode session and issue a unique per-viewer leaseId. */
   async acquireLive(
     channelId: string,
     codec: Codec,
     quality: Quality,
     owner?: LeaseOwner,
-    mode: StreamMode = 'hls'
-  ): Promise<{ sessionId: string; playlistUrl: string; mode: StreamMode }> {
+    mode: StreamMode = 'hls',
+    audio: AudioSelection = DEFAULT_AUDIO_SELECTION
+  ): Promise<LeaseResult> {
     const safeChannelId = assertValidChannelId(channelId)
-    const key = liveSessionKey(safeChannelId, codec, quality, mode)
+    const key = liveSessionKey(safeChannelId, codec, quality, mode, audio)
+    if (admission.closed) throw new Error('stream_manager_shutting_down')
 
     const existing = byKey.get(key)
     if (existing) return issueLease(existing, owner)
@@ -187,24 +224,39 @@ export const streamManager = {
 
     if (activeLiveSessionCount() >= env.MAX_LIVE_SESSIONS) throw new Error('max_live_sessions_reached')
 
-    const bootPromise = bootLiveSession(safeChannelId, codec, quality, mode, bootHooks)
+    const bootPromise = bootLiveSession(safeChannelId, codec, quality, mode, bootHooks, audio)
     pending.set(key, bootPromise)
+    signalActivity(key) // live start preempts idle encode jobs immediately
     let session: Session
     try {
       session = await bootPromise
     } finally {
       pending.delete(key)
+      signalActivity(key)
     }
+    // Booted after shutdown began: the registration guard already tore it down.
+    if (admission.closed || byKey.get(key) !== session) throw new Error('stream_manager_shutting_down')
     return issueLease(session, owner)
   },
 
   /** Acquire (or join) a VOD HLS session backed by the persistent cache under RECORDINGS_DIR/.hls-cache. */
-  async acquireRecording(
+  acquireRecording(
     recordingId: string,
     filePath: string,
-    owner?: LeaseOwner
-  ): Promise<{ sessionId: string; playlistUrl: string }> {
-    return leaseRecordingSession(recordingId, filePath, owner)
+    owner?: LeaseOwner,
+    opts: RecordingAudioOptions = {}
+  ): Promise<LeaseResult> {
+    return leaseRecordingSession(recordingId, filePath, owner, opts)
+  },
+
+  /** Acquire (or join) chase playback of an in-progress recording's growing `.tmp.ts`. */
+  acquireChase(
+    recordingId: string,
+    tmpPath: string,
+    owner?: LeaseOwner,
+    opts: RecordingAudioOptions = {}
+  ): Promise<LeaseResult> {
+    return acquireChaseSession(recordingId, tmpPath, owner, opts)
   },
 
   /** Release a lease (also forgets any revivable record). 'forbidden' if the requester does not own it. */
@@ -213,7 +265,7 @@ export const streamManager = {
     if (ownerId !== null && requester && requester.role !== 'admin' && ownerId !== requester.userId) {
       return 'forbidden'
     }
-    revocation.gen++
+    // Lease-scoped: never bumps any generation (other viewers' in-flight admissions are unaffected).
     expiredVodLeases.delete(leaseId)
     detachLease(leaseId)
     return 'ok'
@@ -221,32 +273,31 @@ export const streamManager = {
 
   /** Immediately revoke all stream leases owned by a user (on disable/delete/password reset). */
   revokeUserLeases(userId: string): void {
-    revocation.gen++
+    bumpOwnerGeneration('user', userId)
     purgeExpiredVodLeases((e) => e.userId === userId)
     for (const lease of [...leases.values()]) if (lease.userId === userId) detachLease(lease.leaseId)
   },
 
   /** Immediately revoke all stream leases tied to an auth session (on logout/revoke). */
   revokeAuthSessionLeases(authSessionId: string): void {
-    revocation.gen++
+    bumpOwnerGeneration('auth', authSessionId)
     purgeExpiredVodLeases((e) => e.authSessionId === authSessionId)
     for (const lease of [...leases.values()]) if (lease.authSessionId === authSessionId) detachLease(lease.leaseId)
   },
 
-  /** Tear down every trace of a recording's VOD playback (deleted recording): sessions, leases, cache dir. */
-  async invalidateRecordingCache(recordingId: string): Promise<void> {
-    revocation.gen++
-    purgeExpiredVodLeases((e) => e.recordingId === recordingId)
-    const key = recordingSessionKey(recordingId)
-    const inFlight = pending.get(key)
-    if (inFlight) await inFlight.catch(() => {})
-    const active = byKey.get(key)
-    if (active) await killSession(active, true)
-    for (const lease of [...leases.values()]) if (lease.key === key) leases.delete(lease.leaseId)
-    purgeExpiredVodLeases((e) => e.recordingId === recordingId)
-    revocation.gen++
-    await rmDir(vodCacheDirFor(recordingId))
+  /** Tear down every trace of a recording's VOD/chase playback (all variants) under the barrier. */
+  invalidateRecordingCache(recordingId: string): Promise<void> {
+    return withRecordingBarrier(recordingId, () => invalidateUnlocked(recordingId))
   },
+
+  /** Under the barrier: when idle, invalidate caches and run `onIdle`; resolves whether it ran. */
+  invalidateRecordingCacheIfIdle(recordingId: string, onIdle: () => Promise<void>): Promise<boolean> {
+    return invalidateIfIdleUnderBarrier(recordingId, () => invalidateUnlocked(recordingId), onIdle)
+  },
+
+  hasActiveRecordingLeases,
+  onRecordingLeasesDrained,
+  killAllChaseSessions,
 
   getStreamInfo(leaseId: string): StreamInfo | null {
     const lease = leases.get(leaseId)
@@ -267,22 +318,23 @@ export const streamManager = {
     }
   },
 
-  async shutdownAll(): Promise<void> {
-    const sessions = [...byKey.values()]
-    stateLogger.info({ count: sessions.length }, 'shutting down all sessions')
-    stopWatchdog()
-    stopSizeMonitor()
-    await Promise.all(sessions.map((session) => killSession(session)))
-    leases.clear()
-    expiredVodLeases.clear()
-  },
+  /** Close admission, drain in-flight boots / revivals (bounded), then kill every session (incl. late boots). */
+  shutdownAll: (): Promise<void> => shutdownAllSessions(SHUTDOWN_DRAIN_MS),
 
   getSessionDir(leaseId: string): string | null {
     return getSessionHandle(leaseId)?.outputDir ?? null
   },
 
   getSessionHandle,
-  resolveOrReviveSessionHandle
+  resolveOrReviveSessionHandle: (leaseId: string): Promise<SessionHandle | null> => {
+    if (admission.closed) return Promise.resolve(getSessionHandle(leaseId))
+    return resolveOrRevive(leaseId, (recordingId, filePath, opts, isRevoked) => {
+      const recordingCheck = admissionGuard(recordingId)
+      return acquireRecordingSession(recordingId, filePath, opts, () =>
+        isRevoked() ? 'lease_revoked' : recordingCheck()
+      )
+    })
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +349,6 @@ export function _streamStateForTests() {
     leases: leases.size,
     pending: pending.size,
     expiredVodLeases: expiredVodLeases.size,
-    revocationGen: revocation.gen,
     watchdogRunning: isWatchdogRunning(),
     vodTranscodes: activeVodTranscodeCount()
   }
@@ -309,11 +360,31 @@ export function _expiredVodLeaseForTests(leaseId: string) {
 
 export async function _resetStreamManagerForTests(): Promise<void> {
   await streamManager.shutdownAll()
+  admission.closed = false
   byKey.clear()
   leases.clear()
   pending.clear()
   pendingTranscodeKeys.clear()
   expiredVodLeases.clear()
   pendingRevivals.clear()
+  revivalRecordingIds.clear()
   _resetRevivalDepsForTests()
+  _resetStreamLifecycleForTests()
 }
+
+// ---------------------------------------------------------------------------
+// Late-bound hooks (encode queue / deletion never import this module directly)
+// ---------------------------------------------------------------------------
+
+registerStreamHooks({
+  hasActiveRecordingLeases,
+  activeLiveCount: activeLiveSessionCount,
+  activeVodTranscodeCount,
+  onRecordingLeasesDrained,
+  invalidateRecordingCache: (recordingId) => streamManager.invalidateRecordingCache(recordingId),
+  invalidateRecordingCacheIfIdle: (recordingId, onIdle) =>
+    streamManager.invalidateRecordingCacheIfIdle(recordingId, onIdle)
+})
+setChaseLowDiskHandler(async () => {
+  await killAllChaseSessions()
+})

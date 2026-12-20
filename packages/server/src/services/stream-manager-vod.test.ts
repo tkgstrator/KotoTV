@@ -344,9 +344,11 @@ describe('expired VOD lease revival', () => {
 describe('invalidateRecordingCache', () => {
   test('tears down active sessions, leases and the cache directory', async () => {
     const { sessionId } = await streamManager.acquireRecording(REC_A, recFile, OWNER)
-    const before = _streamStateForTests().revocationGen
+    const before = streamManager.recordingGeneration(REC_A)
+    const otherBefore = streamManager.recordingGeneration(REC_B)
     await streamManager.invalidateRecordingCache(REC_A)
-    expect(_streamStateForTests().revocationGen).toBeGreaterThan(before)
+    expect(streamManager.recordingGeneration(REC_A)).toBeGreaterThan(before)
+    expect(streamManager.recordingGeneration(REC_B)).toBe(otherBefore) // per-recording, never global
     expect(_streamStateForTests().sessions).toBe(0)
     expect(streamManager.getSessionHandle(sessionId)).toBeNull()
     expect(await exists(path.join(root, '.hls-cache', REC_A))).toBe(false)

@@ -1,6 +1,6 @@
-// Per-recording session internals for the recording manager: ActiveRecording state, Recording row
-// preparation (disk check before tuner open), the mirakc -> file stream session, the end-of-broadcast
-// timer, and DB finalisation (partial preservation, empty/failed handling, retention trigger).
+// Per-recording session internals: ActiveRecording state, Recording row prep (disk check before tuner
+// open), mirakc -> file streaming with TS stats checkpoints, the end timer, and atomic DB finalisation
+// (partial preservation, failure handling, auto-encode enqueue, webhooks, retention trigger).
 
 import { mkdir, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
@@ -8,11 +8,14 @@ import { env } from '@server/lib/config'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
 import { deriveFinalRecordingPath } from '@server/lib/recording-files'
+import { createAutoEncodeJobInTx } from '@server/services/encode-auto-enqueue'
+import { notifyEncodeJobEnqueued } from '@server/services/encode-hooks'
 import { mirakcClient } from '@server/services/mirakc-client'
 import { enforceKeepLatestN } from '@server/services/recording-deletion'
 import { emitRecordingEvent } from '@server/services/recording-events'
+import { isLeaderLockHeld } from '@server/services/recording-lock'
 import { ensureRecordingThumbnail } from '@server/services/recording-thumbnail'
-import type { SchedulableRecord } from '@server/services/recording-types'
+import type { SchedulableRecord, TsPacketStats } from '@server/services/recording-types'
 import {
   alignTsFileToPacketBoundary,
   checkRecordingDiskSpace,
@@ -22,6 +25,8 @@ import {
   runRecordingStreamLoop,
   type StreamLoopState
 } from '@server/services/recording-writer'
+import { addTsStats, ZERO_TS_STATS } from '@server/services/ts-packet-scanner'
+import { emitWebhook } from '@server/services/webhook-bus'
 
 /** Hard cap on a single recording's length, measured from its actual start. */
 const MAX_RECORDING_DURATION_MS = 24 * 60 * 60 * 1000
@@ -53,6 +58,9 @@ export type ActiveRecording = StreamLoopState & {
   resumedFromCrash: boolean
   /** The Recording row was already completed when (re)claimed: nothing to finalise. */
   alreadyCompleted: boolean
+  /** TS counters persisted before this session's writer opened (non-zero only on crash resume). */
+  baseTsStats: TsPacketStats
+  sessionTsStats: () => TsPacketStats
 }
 
 export type ResumeInfo = { recordingId: string; tmpPath: string | null }
@@ -100,8 +108,38 @@ export function createActive(
     startedLate: opts.startedLate,
     resumedFromCrash: opts.resumedFromCrash,
     alreadyCompleted: false,
-    bytesWritten: 0
+    bytesWritten: 0,
+    baseTsStats: ZERO_TS_STATS,
+    sessionTsStats: () => ZERO_TS_STATS
   }
+}
+
+/** Cumulative (base + this session) TS counters, clamped to INT32_MAX. */
+export function totalTsStats(active: ActiveRecording): TsPacketStats {
+  return addTsStats(active.baseTsStats, active.sessionTsStats())
+}
+
+/** Persist cumulative TS counters while the row is still `recording` (checkpoint / suspend flush). */
+async function persistTsStats(active: ActiveRecording): Promise<void> {
+  if (!active.recordingId || !isLeaderLockHeld()) return
+  await prisma.recording.updateMany({
+    where: { id: active.recordingId, status: 'recording' },
+    data: totalTsStats(active)
+  })
+}
+
+function recordingRef(active: ActiveRecording) {
+  const { recordingId, scheduleId, channelId, title } = active
+  return { recordingId, scheduleId, channelId, title }
+}
+
+/** disk_low webhook (rate-limited by the notifier); statfs when free space is not already known. */
+async function emitDiskLow(reason: string | null, knownFreeBytes?: number): Promise<void> {
+  if (reason !== 'disk_full') return
+  const freeBytes = knownFreeBytes ?? (await checkRecordingDiskSpace(env.RECORDINGS_DIR, 0)).freeBytes
+  if (freeBytes === undefined) return
+  const requiredBytes = env.RECORDING_MIN_FREE_MB * 1024 * 1024
+  emitWebhook({ event: 'disk_low', data: { dir: env.RECORDINGS_DIR, freeBytes, requiredBytes } })
 }
 
 async function upsertRecordingRow(active: ActiveRecording, tmpPath: string): Promise<boolean> {
@@ -126,7 +164,9 @@ async function upsertRecordingRow(active: ActiveRecording, tmpPath: string): Pro
     sizeBytes: null,
     durationSec: null,
     isPartial: false,
-    warningReason: null
+    warningReason: null,
+    // A fresh recording (incl. a retry of a failed row) starts its packet diagnostics from zero.
+    ...ZERO_TS_STATS
   }
   const row = existing
     ? await prisma.recording.update({ where: { id: existing.id }, data })
@@ -151,11 +191,11 @@ async function prepareRecording(
   const disk = await checkRecordingDiskSpace(env.RECORDINGS_DIR, env.RECORDING_MIN_FREE_MB * 1024 * 1024)
   if (!disk.ok) {
     rmgrLogger.error({ scheduleId, freeBytes: disk.freeBytes, reason: disk.reason }, 'insufficient recording disk')
+    void emitDiskLow(disk.reason, disk.freeBytes)
     active.interruptedReason = disk.reason
     return null
   }
   if (abortController.signal.aborted) return null
-
   const tmpPath =
     resume?.tmpPath ??
     path.join(env.RECORDINGS_DIR, `${buildSafeFilename(active.startedAt, scheduleId, active.title)}.tmp.ts`)
@@ -164,9 +204,13 @@ async function prepareRecording(
   try {
     if (resume) {
       active.recordingId = resume.recordingId
-      if (resume.tmpPath !== tmpPath) {
-        await prisma.recording.update({ where: { id: resume.recordingId }, data: { tempFilePath: tmpPath } })
-      }
+      const row = await prisma.recording.update({
+        where: { id: resume.recordingId },
+        data: resume.tmpPath !== tmpPath ? { tempFilePath: tmpPath } : {},
+        select: { dropCount: true, errorCount: true, scrambleCount: true }
+      })
+      // Continue from the last checkpoint (bytes after it, lost by the crash, are not rescanned).
+      active.baseTsStats = addTsStats(ZERO_TS_STATS, row)
     } else if (!(await upsertRecordingRow(active, tmpPath))) {
       return null
     }
@@ -175,13 +219,13 @@ async function prepareRecording(
     active.interruptedReason = 'db_error'
     return null
   }
-  if (active.recordingId) {
+  if (active.recordingId)
     emitRecordingEvent({ type: 'status-changed', recordingId: active.recordingId, status: 'recording' })
-  }
   if (abortController.signal.aborted) return null
   try {
     const writer = await RecordingFileWriter.open(tmpPath, { append: resume !== null })
     active.bytesWritten = writer.size
+    active.sessionTsStats = () => writer.getPacketStats()
     return writer
   } catch (err) {
     rmgrLogger.error({ scheduleId, tmpPath, err }, 'failed to open recording file')
@@ -203,7 +247,11 @@ export async function runRecordingSession(active: ActiveRecording, resume: Resum
     }
     active.phase = 'streaming'
     armEndTimer(active)
-    await runRecordingStreamLoop(active, writer, openMirakcStream, rmgrLogger)
+    const window = { startedAt: active.startedAt.toISOString(), endAt: new Date(active.endAtMs).toISOString() }
+    if (!resume) emitWebhook({ event: 'recording_started', data: { ...recordingRef(active), ...window } })
+    await runRecordingStreamLoop(active, writer, openMirakcStream, rmgrLogger, {
+      onStatsCheckpoint: () => persistTsStats(active)
+    })
   } catch (err) {
     rmgrLogger.error({ scheduleId: active.scheduleId, err }, 'recording session crashed')
     active.interruptedReason ??= 'recording_error'
@@ -231,6 +279,8 @@ export async function commitFinalisation(active: ActiveRecording): Promise<void>
   const { scheduleId, recordingId, tmpPath, finalPath, interruptedReason: reason } = active
   if (active.alreadyCompleted) return
   if (active.stopMode === 'server_suspend') {
+    // Flush the latest counters so the resumed session continues from an exact base.
+    await persistTsStats(active).catch((err) => rmgrLogger.warn({ scheduleId, err }, 'TS stats suspend flush failed'))
     rmgrLogger.info({ scheduleId, recordingId, tmpPath }, 'recording suspended for restart (left at recording)')
     return
   }
@@ -260,11 +310,14 @@ export async function commitFinalisation(active: ActiveRecording): Promise<void>
       return
     }
     const isPartial = reason !== null || active.startedLate || active.resumedFromCrash
-    const warningReason =
+    const stats = totalTsStats(active)
+    const baseWarning =
       reason ?? (active.resumedFromCrash ? 'server_restart' : active.startedLate ? 'late_start' : null)
+    const warningReason = baseWarning ?? (stats.dropCount >= env.TS_DROP_WARNING_THRESHOLD ? 'ts_drops' : null)
     const failureReason = reason && FAULT_REASONS.has(reason) ? reason : null
-    await prisma.$transaction([
-      prisma.recording.update({
+    // Completion, packet stats and the auto-encode intent commit atomically.
+    const encodeJobId = await prisma.$transaction(async (tx) => {
+      await tx.recording.update({
         where: { id: recordingId },
         data: {
           status: 'completed',
@@ -275,14 +328,25 @@ export async function commitFinalisation(active: ActiveRecording): Promise<void>
           endedAt,
           durationSec,
           isPartial,
-          warningReason
+          warningReason,
+          ...stats
         }
-      }),
-      prisma.recordingSchedule.updateMany({ where: { id: scheduleId }, data: { status: 'completed', failureReason } })
-    ])
+      })
+      const [sched] = await tx.recordingSchedule.updateManyAndReturn({
+        where: { id: scheduleId },
+        data: { status: 'completed', failureReason },
+        select: { encodeProfileId: true }
+      })
+      return createAutoEncodeJobInTx(tx, { recordingId, encodeProfileId: sched?.encodeProfileId })
+    })
     emitRecordingEvent({ type: 'status-changed', recordingId, status: 'completed' })
     emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: 'completed' })
-    rmgrLogger.info({ scheduleId, recordingId, durationSec, sizeBytes: size, warningReason }, 'recording finalised')
+    const summary = { durationSec, sizeBytes: size, isPartial, warningReason, ...stats }
+    rmgrLogger.info({ scheduleId, recordingId, ...summary }, 'recording finalised')
+    const window = { startedAt: active.startedAt.toISOString(), endedAt: endedAt.toISOString() }
+    emitWebhook({ event: 'recording_completed', data: { ...recordingRef(active), ...summary, ...window } })
+    void emitDiskLow(reason)
+    if (encodeJobId) notifyEncodeJobEnqueued()
     void ensureRecordingThumbnail({
       id: recordingId,
       filePath: finalPath,
@@ -320,7 +384,8 @@ async function failRecording(
         isPartial: false,
         warningReason: reason,
         endedAt,
-        durationSec
+        durationSec,
+        ...totalTsStats(active)
       }
     }),
     prisma.recordingSchedule.updateMany({ where: { id: scheduleId, status: 'recording' }, data: scheduleData })
@@ -328,4 +393,6 @@ async function failRecording(
   if (recordingId) emitRecordingEvent({ type: 'status-changed', recordingId, status: 'failed' })
   emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: scheduleData.status })
   rmgrLogger.warn({ scheduleId, recordingId, reason, stopMode: active.stopMode }, 'recording produced no usable file')
+  if (!userStop) emitWebhook({ event: 'recording_failed', data: { ...recordingRef(active), reason } })
+  void emitDiskLow(reason)
 }

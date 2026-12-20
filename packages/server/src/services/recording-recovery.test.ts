@@ -11,6 +11,8 @@ import {
   recoverCrashedRecordings
 } from '@server/services/recording-recovery'
 import { _resetThumbnailServiceForTests, markThumbnailServiceStopping } from '@server/services/recording-thumbnail'
+import type { DeliveredWebhookEvent } from '@server/services/recording-types'
+import { registerWebhookSink } from '@server/services/webhook-bus'
 
 // ---------------------------------------------------------------------------
 // In-memory Prisma double (only the calls recording-recovery makes)
@@ -120,7 +122,9 @@ function createFakeDb() {
         return { count: 1 }
       }
     },
-    $transaction: (ops: Promise<unknown>[]) => Promise.all(ops)
+    // Supports both the batch (array) and the interactive (callback) transaction forms.
+    $transaction: (arg: Promise<unknown>[] | ((tx: unknown) => Promise<unknown>)): Promise<unknown> =>
+      typeof arg === 'function' ? arg(db) : Promise.all(arg)
   }
   return { db: db as unknown as RecoveryDb, schedules, recordings, recBySchedule }
 }
@@ -346,5 +350,34 @@ describe('reconcileStoppedOrphan', () => {
     const s = addSchedule({ status: 'completed' })
     expect(await reconcileStoppedOrphan(s.id, fake.db)).toBe(false)
     expect(await reconcileStoppedOrphan(randomUUID(), fake.db)).toBe(false)
+  })
+})
+
+describe('recovery webhooks', () => {
+  test('salvage emits recording_completed with checkpointed TS stats; failures emit recording_failed', async () => {
+    const events: DeliveredWebhookEvent[] = []
+    const unregister = registerWebhookSink((e) => events.push(e))
+    try {
+      const salvaged = addSchedule()
+      const { tmp } = names(salvaged)
+      addRecording(salvaged, { tempFilePath: tmp, dropCount: 9, errorCount: 2 } as Partial<Rec>)
+      await writeFile(tmp, new Uint8Array(188 * 2))
+      const empty = addSchedule()
+      addRecording(empty)
+      await run()
+      const completed = events.find((e) => e.event === 'recording_completed')
+      expect(completed?.data).toMatchObject({ scheduleId: salvaged.id, dropCount: 9, errorCount: 2, scrambleCount: 0 })
+      const failed = events.find((e) => e.event === 'recording_failed')
+      expect(failed?.data).toMatchObject({ scheduleId: empty.id, reason: 'server_restart' })
+
+      // A user stop with nothing recorded (schedule -> cancelled) is never announced as a failure.
+      events.length = 0
+      const stopped = addSchedule({ endAt: new Date(NOW + 20 * 60_000) })
+      addRecording(stopped)
+      await reconcileStoppedOrphan(stopped.id, fake.db)
+      expect(events).toEqual([])
+    } finally {
+      unregister()
+    }
   })
 })

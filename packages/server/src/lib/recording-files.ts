@@ -1,4 +1,4 @@
-import { realpath, stat } from 'node:fs/promises'
+import { lstat, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { env } from '@server/lib/config'
 
@@ -13,6 +13,71 @@ type ResolveSafeOptions = {
 }
 
 /**
+ * Outcome of a checked resolve. `missing` is a CONFIRMED absence (ENOENT / ENOTDIR on the target);
+ * `unsafe` is a permanent rejection (outside RECORDINGS_DIR, not a regular file, wrong extension,
+ * empty, symlink loop); `io_error` is a transient / unknown failure (EIO, EACCES, EBUSY, an
+ * unreadable or unmounted RECORDINGS_DIR, ...) that callers must retry rather than treat as gone.
+ */
+export type SafeRecordingPathResult =
+  | { status: 'ok'; path: string }
+  | { status: 'missing' }
+  | { status: 'unsafe' }
+  | { status: 'io_error'; code: string }
+
+const MISSING_CODES = new Set(['ENOENT', 'ENOTDIR'])
+const PERMANENT_CODES = new Set(['ELOOP', 'ENAMETOOLONG', 'EINVAL'])
+
+const errCode = (err: unknown): string => {
+  const code = (err as { code?: unknown } | null)?.code
+  return typeof code === 'string' && code.length > 0 ? code : 'EUNKNOWN'
+}
+
+function classifyTargetError(err: unknown): SafeRecordingPathResult {
+  const code = errCode(err)
+  if (MISSING_CODES.has(code)) return { status: 'missing' }
+  if (PERMANENT_CODES.has(code)) return { status: 'unsafe' }
+  return { status: 'io_error', code }
+}
+
+async function realBasePrefix(): Promise<string> {
+  const realBase = await realpath(env.RECORDINGS_DIR)
+  return realBase.endsWith(path.sep) ? realBase : `${realBase}${path.sep}`
+}
+
+/**
+ * Like {@link resolveSafeRecordingPath} but distinguishes a confirmed-missing file from a transient
+ * I/O failure, so durable cleanup can keep retrying instead of silently forgetting the path.
+ */
+export async function resolveSafeRecordingPathChecked(
+  filePath: string,
+  opts: ResolveSafeOptions = {}
+): Promise<SafeRecordingPathResult> {
+  if (opts.allowedExts && !opts.allowedExts.test(filePath)) return { status: 'unsafe' }
+  let prefix: string
+  try {
+    prefix = await realBasePrefix()
+  } catch (err) {
+    // The recordings root itself is unavailable (unmounted NAS, permissions): never "missing".
+    return { status: 'io_error', code: errCode(err) }
+  }
+  let realTarget: string
+  try {
+    realTarget = await realpath(filePath)
+  } catch (err) {
+    return classifyTargetError(err)
+  }
+  if (!realTarget.startsWith(prefix)) return { status: 'unsafe' }
+  try {
+    const info = await stat(realTarget)
+    if (!info.isFile()) return { status: 'unsafe' }
+    if (opts.requireNonEmpty && info.size <= 0) return { status: 'unsafe' }
+  } catch (err) {
+    return classifyTargetError(err)
+  }
+  return { status: 'ok', path: realTarget }
+}
+
+/**
  * Resolve `filePath` to its real path, only if it is a regular file strictly inside RECORDINGS_DIR
  * (symlink escapes and `..` traversal are rejected). Returns null on any failure.
  */
@@ -20,15 +85,25 @@ export async function resolveSafeRecordingPath(
   filePath: string,
   opts: ResolveSafeOptions = {}
 ): Promise<string | null> {
-  if (opts.allowedExts && !opts.allowedExts.test(filePath)) return null
+  const res = await resolveSafeRecordingPathChecked(filePath, opts)
+  return res.status === 'ok' ? res.path : null
+}
+
+/**
+ * Validate a path we are about to CREATE: its parent must resolve strictly inside RECORDINGS_DIR
+ * and nothing (not even a dangling symlink) may exist at it yet. Returns the canonical path or null.
+ */
+export async function resolveSafeRecordingDestination(filePath: string): Promise<string | null> {
   try {
-    const [realBase, realTarget] = await Promise.all([realpath(env.RECORDINGS_DIR), realpath(filePath)])
-    const prefix = realBase.endsWith(path.sep) ? realBase : `${realBase}${path.sep}`
-    if (!realTarget.startsWith(prefix)) return null
-    const info = await stat(realTarget)
-    if (!info.isFile()) return null
-    if (opts.requireNonEmpty && info.size <= 0) return null
-    return realTarget
+    const prefix = await realBasePrefix()
+    const parent = await realpath(path.dirname(filePath))
+    const dest = path.join(parent, path.basename(filePath))
+    if (!dest.startsWith(prefix)) return null
+    const present = await lstat(dest).then(
+      () => true,
+      (err) => (MISSING_CODES.has(errCode(err)) ? false : null)
+    )
+    return present === false ? dest : null
   } catch {
     return null
   }

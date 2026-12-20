@@ -33,6 +33,7 @@ function serialize(row: {
   isDefault: boolean
   keepOriginalResolution: boolean
   resolution: string
+  deleteOriginal: boolean
   createdAt: Date
   updatedAt: Date
 }): EncodeProfile {
@@ -50,6 +51,7 @@ function serialize(row: {
     isDefault: row.isDefault,
     keepOriginalResolution: row.keepOriginalResolution,
     resolution: row.resolution,
+    deleteOriginal: row.deleteOriginal,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString()
   })
@@ -121,7 +123,8 @@ const encodeProfilesRoute = new Hono<{ Variables: AuthVariables }>()
           qpValue: body.qpValue,
           isDefault: body.isDefault,
           keepOriginalResolution: body.keepOriginalResolution,
-          resolution: body.resolution
+          resolution: body.resolution,
+          deleteOriginal: body.deleteOriginal
         }
       })
     })
@@ -205,7 +208,8 @@ const encodeProfilesRoute = new Hono<{ Variables: AuthVariables }>()
           ...(body.qpValue !== undefined ? { qpValue: body.qpValue } : {}),
           ...(body.isDefault !== undefined ? { isDefault: body.isDefault } : {}),
           ...(body.keepOriginalResolution !== undefined ? { keepOriginalResolution: body.keepOriginalResolution } : {}),
-          ...(body.resolution !== undefined ? { resolution: body.resolution } : {})
+          ...(body.resolution !== undefined ? { resolution: body.resolution } : {}),
+          ...(body.deleteOriginal !== undefined ? { deleteOriginal: body.deleteOriginal } : {})
         }
       })
     })

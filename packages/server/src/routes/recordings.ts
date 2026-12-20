@@ -4,6 +4,9 @@ import type { AuthVariables } from '@server/lib/auth-middleware'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
 import { buildContentDisposition, buildFileResponse, resolveSafeRecordingPath } from '@server/lib/recording-files'
+import { recordingEncodeRoute } from '@server/routes/encode-jobs'
+import { PRIVATE_NO_STORE, recordingPlaybackRoute } from '@server/routes/recording-playback'
+import { recordingTracksRoute } from '@server/routes/recording-tracks'
 import {
   admitManualSchedule,
   assertCanManage,
@@ -28,6 +31,7 @@ import {
   stopActiveRecording,
   waitForRecordingRecovery
 } from '@server/services/recording-manager'
+import { loadPlayback, loadPlaybackMap, resolvePlaybackScope } from '@server/services/recording-playback'
 import { ensureRecordingThumbnail, resolveSafeThumbnailPath } from '@server/services/recording-thumbnail'
 import { runConflictResolution, withRuleMatcherLock } from '@server/services/rule-matcher'
 import { Hono } from 'hono'
@@ -61,6 +65,11 @@ function freeTunerSlot(scheduleId: string): void {
 }
 
 const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
+  // IMPORTANT: sub-routes (GET /history, PATCH|DELETE /:id/playback, GET /:id/tracks, POST /:id/encode)
+  // MUST be mounted before /:id so "history" is never captured as a recording id.
+  .route('/', recordingPlaybackRoute)
+  .route('/', recordingTracksRoute)
+  .route('/', recordingEncodeRoute)
   // IMPORTANT: /events MUST be declared before /:id so Hono does not match "events" as a UUID!
   .get('/events', (c) => {
     return streamSSE(c, async (stream) => {
@@ -194,12 +203,18 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
   .get('/:id', zValidator('param', RecordingParamSchema), async (c) => {
     const { id } = c.req.valid('param')
 
+    const includePlayback = c.req.query('includePlayback') !== 'false'
+    const scope = includePlayback ? resolvePlaybackScope(c.get('auth')) : null
+
     const row = await prisma.recording.findUnique({ where: { id } })
     if (!row) {
       throw new HTTPException(404, { message: 'recording not found' })
     }
 
-    return c.json(RecordingSchema.parse(serializeRecording(row)))
+    if (!scope) return c.json(RecordingSchema.parse(serializeRecording(row)))
+    const playback = await loadPlayback(scope, id)
+    c.header('Cache-Control', PRIVATE_NO_STORE)
+    return c.json(RecordingSchema.parse(serializeRecording(row, playback)))
   })
   // PATCH /api/recordings/:id — toggle the `protected` flag (owner or admin).
   .patch('/:id', zValidator('param', RecordingParamSchema), zValidator('json', PatchRecordingSchema), async (c) => {
@@ -238,9 +253,20 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
       })
     ])
 
+    const scope = parsedQuery.data.includePlayback !== 'false' ? resolvePlaybackScope(c.get('auth')) : null
+    const playbackMap = scope
+      ? await loadPlaybackMap(
+          scope,
+          recordings.map((r) => r.id)
+        )
+      : null
+    if (playbackMap) c.header('Cache-Control', PRIVATE_NO_STORE)
+
     const body = RecordingListResponseSchema.parse({
       schedules: schedules.map(serializeSchedule),
-      recordings: recordings.map(serializeRecording)
+      recordings: recordings.map((r) =>
+        playbackMap ? serializeRecording(r, playbackMap.get(r.id) ?? null) : serializeRecording(r)
+      )
     })
 
     return c.json(body)

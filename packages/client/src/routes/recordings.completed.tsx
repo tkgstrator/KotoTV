@@ -178,7 +178,11 @@ function makeDummyRecordings(): Recording[] {
       isPartial: false,
       warningReason: null,
       createdAt: createdAt.toISOString(),
-      updatedAt: endedAt.toISOString()
+      updatedAt: endedAt.toISOString(),
+      dropCount: 0,
+      errorCount: 0,
+      scrambleCount: 0,
+      encodedProfileId: null
     } satisfies Recording
   })
 }

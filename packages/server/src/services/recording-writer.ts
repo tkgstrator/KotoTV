@@ -2,6 +2,8 @@
 // and the mirakc reconnect loop that pumps a live TS stream into a `.tmp.ts` file.
 
 import { type FileHandle, open, stat, statfs, truncate } from 'node:fs/promises'
+import type { TsPacketStats } from '@server/services/recording-types'
+import { createStatsCheckpointer, TsPacketScanner } from '@server/services/ts-packet-scanner'
 import type { Logger } from 'pino'
 
 export const TS_PACKET_SIZE = 188
@@ -10,6 +12,8 @@ const FLUSH_INTERVAL_MS = 2_000
 export const MAX_CONSECUTIVE_RECONNECT_RETRIES = 5
 export const MAX_TOTAL_RECONNECTS = 30
 export const SUSTAINED_STREAM_RESET_MS = 30_000
+/** Periodic persistence interval for inline TS packet counters while recording. */
+export const TS_STATS_CHECKPOINT_MS = 60_000
 /** A clean EOF this close to the deadline is treated as the natural end of the broadcast. */
 const EOF_END_GRACE_MS = 2_000
 const DISK_FULL_CODES = new Set(['ENOSPC', 'EDQUOT'])
@@ -93,6 +97,8 @@ export class RecordingFileWriter {
   private lastFlushAt = Date.now()
   private poisonError: DiskWriteError | null = null
   private closed = false
+  /** Inline H.222.0 diagnostics over every byte accepted by `write()` since open. */
+  private readonly scanner = new TsPacketScanner()
 
   constructor(
     private readonly fh: WriterFileHandle,
@@ -132,6 +138,7 @@ export class RecordingFileWriter {
     if (this.poisonError) throw this.poisonError
     if (this.closed) throw new DiskWriteError(Object.assign(new Error('write after close'), { code: 'EBADF' }))
     if (chunk.byteLength === 0) return
+    this.scanner.feed(chunk)
     this.pendingChunks.push(chunk)
     this.pendingBytes += chunk.byteLength
     if (this.pendingBytes >= FLUSH_THRESHOLD_BYTES || Date.now() - this.lastFlushAt >= FLUSH_INTERVAL_MS) {
@@ -163,8 +170,15 @@ export class RecordingFileWriter {
     }
   }
 
+  /** Cumulative packet counters for the bytes written through this writer (not the pre-existing file). */
+  getPacketStats(): TsPacketStats {
+    return this.scanner.getStats()
+  }
+
   /** Flush, then truncate the file to a 188-byte packet boundary (called before reconnect appends). */
   async flushAndAlign188(): Promise<number> {
+    // The truncated partial packet is never inspected and a reconnect restarts every PID's CC.
+    this.scanner.resetSync()
     await this.flush()
     try {
       const { size } = await this.fh.stat()
@@ -227,12 +241,23 @@ export type StreamLoopTuning = {
   backoffMs: (attempt: number) => number
   eofRetryDelayMs: number
   sustainedResetMs: number
+  checkpointIntervalMs: number
+}
+
+export type StreamLoopOptions = Partial<StreamLoopTuning> & {
+  /**
+   * Invoked at most every `checkpointIntervalMs` (never concurrently) with the writer's cumulative
+   * packet stats when they changed since the last checkpoint. Failures are logged, never fatal.
+   * Any in-flight checkpoint settles before runRecordingStreamLoop resolves.
+   */
+  onStatsCheckpoint?: (stats: TsPacketStats) => Promise<void> | void
 }
 
 const DEFAULT_TUNING: StreamLoopTuning = {
   backoffMs: (attempt) => Math.min(5_000, 1_000 * 2 ** (attempt - 1)),
   eofRetryDelayMs: 1_000,
-  sustainedResetMs: SUSTAINED_STREAM_RESET_MS
+  sustainedResetMs: SUSTAINED_STREAM_RESET_MS,
+  checkpointIntervalMs: TS_STATS_CHECKPOINT_MS
 }
 
 export function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
@@ -264,8 +289,15 @@ export async function runRecordingStreamLoop(
   writer: RecordingFileWriter,
   openStream: OpenRecordingStream,
   log: Pick<Logger, 'warn' | 'error'>,
-  tuning: StreamLoopTuning = DEFAULT_TUNING
+  options: StreamLoopOptions = {}
 ): Promise<void> {
+  const tuning: StreamLoopTuning = { ...DEFAULT_TUNING, ...options }
+  const checkpoint = createStatsCheckpointer(
+    () => writer.getPacketStats(),
+    options.onStatsCheckpoint,
+    tuning.checkpointIntervalMs,
+    (err) => log.warn({ scheduleId: state.scheduleId, err }, 'TS stats checkpoint failed')
+  )
   const signal = state.abortController.signal
   let attempt = 0
   let totalReconnects = 0
@@ -290,6 +322,7 @@ export async function runRecordingStreamLoop(
             if (value && value.byteLength > 0) {
               await writer.write(value)
               state.bytesWritten += value.byteLength
+              checkpoint.maybe()
               if (attempt > 0 && Date.now() - connStartedAt >= tuning.sustainedResetMs) attempt = 0
             }
           }
@@ -349,5 +382,7 @@ export async function runRecordingStreamLoop(
       }
     }
     state.bytesWritten = writer.size
+    // A late checkpoint must never land after the caller persists final / suspend stats.
+    await checkpoint.settle()
   }
 }

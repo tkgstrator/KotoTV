@@ -1,51 +1,35 @@
+// EPG sync: mirakc programs -> `programs` table (bulk UNNEST upsert + horizon-bounded prune), then
+// schedule propagation (epg-sync-schedules.ts). Every per-service sync goes through the shared
+// single-flight + dirty-rerun mutex `syncChannelSerialized`, used by both the 15-minute full sync and
+// the mirakc SSE subscriber (`syncServicePrograms`). Leader-fenced: every DB commit re-checks that the
+// advisory lock is still held under the generation captured when the pass began.
+
 import { extractProgramGenres } from '@server/lib/arib-genre'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
+import {
+  cancelVanishedSchedules,
+  type NormalizedProgram,
+  propagateScheduleChanges,
+  shouldPruneEpg
+} from '@server/services/epg-sync-schedules'
 import { mirakcClient } from '@server/services/mirakc-client'
 import { emitRecordingEvent } from '@server/services/recording-events'
-import {
-  cancelScheduleTimer,
-  clampRecordingEndAt,
-  extendActiveRecording,
-  isRecordingActive,
-  resyncScheduleTimer,
-  waitForRecordingRecovery
-} from '@server/services/recording-manager'
+import { getLeaderGeneration, isLeaderLockHeld } from '@server/services/recording-lock'
+import { waitForRecordingRecovery } from '@server/services/recording-manager'
 import { runRuleMatcher, withRuleMatcherLock } from '@server/services/rule-matcher'
+
+export { resolveActiveEndAt, shouldPruneEpg } from '@server/services/epg-sync-schedules'
 
 const SYNC_INTERVAL_MS = 15 * 60 * 1000
 const CONCURRENCY = 4
 const CHUNK_SIZE = 500
-/** Below this many stored future programs, any non-empty response may prune. */
-const MIN_COVERAGE_BASELINE = 6
-/** Required horizon of the incoming EPG before pruning (bounded by the stored horizon). */
-const PRUNE_HORIZON_MS = 12 * 60 * 60 * 1000
-/** An active recording's deadline may only be pulled in if it stays at least this far in the future. */
-const SHORTEN_GRACE_MS = 60_000
 
 const epgLogger = logger.child({ module: 'epg-sync' })
 
-const SCHEDULE_SELECT = {
-  id: true,
-  channelId: true,
-  title: true,
-  startAt: true,
-  endAt: true,
-  ruleId: true,
-  encodeProfileId: true,
-  marginStartSec: true,
-  marginEndSec: true,
-  customTime: true
-} as const
-
-type NormalizedProgram = {
-  id: string
-  channelId: string
-  title: string
-  description: string | null
-  startAt: Date
-  endAt: Date
-  genres: string[]
+/** Throws unless the leader lock is still held under generation `gen` (fences stale writers). */
+export function assertEpgLeader(gen: number): void {
+  if (!isLeaderLockHeld() || getLeaderGeneration() !== gen) throw new Error('leader_lock_lost')
 }
 
 async function withConcurrency<T>(
@@ -60,33 +44,6 @@ async function withConcurrency<T>(
     results.push(...settled)
   }
   return results
-}
-
-/** Coverage guard: a partial / truncated EIT response must never prune schedules later in the day. */
-export function shouldPruneEpg(args: {
-  now: Date
-  incomingFutureCount: number
-  maxIncomingEndAt: Date | null
-  existingFutureCount: number
-  existingMaxStartAt: Date | null
-}): boolean {
-  const { now, incomingFutureCount, maxIncomingEndAt, existingFutureCount, existingMaxStartAt } = args
-  if (incomingFutureCount <= 0 || !maxIncomingEndAt) return false
-  const enoughPrograms =
-    existingFutureCount < MIN_COVERAGE_BASELINE ||
-    incomingFutureCount >= Math.max(3, Math.floor(existingFutureCount * 0.5))
-  const horizon = Math.min(existingMaxStartAt?.getTime() ?? 0, now.getTime() + PRUNE_HORIZON_MS)
-  return enoughPrograms && maxIncomingEndAt.getTime() >= horizon
-}
-
-/**
- * Deadline for an active recording after an EPG change. Shortenings are rejected unless they keep
- * the recording running at least SHORTEN_GRACE_MS longer (protects against transient EIT glitches).
- */
-export function resolveActiveEndAt(currentEndAt: Date, nextEndAt: Date, startedAt: Date, nowMs: number): Date {
-  const shortened = nextEndAt.getTime() < currentEndAt.getTime()
-  const target = shortened && nextEndAt.getTime() <= nowMs + SHORTEN_GRACE_MS ? currentEndAt : nextEndAt
-  return clampRecordingEndAt(startedAt, target)
 }
 
 async function upsertPrograms(
@@ -126,97 +83,10 @@ async function upsertPrograms(
   }
 }
 
-type TrackedSchedule = Awaited<ReturnType<typeof loadTrackedSchedules>>[number]
-
-function loadTrackedSchedules(channelId: string, programIds: string[]) {
-  return prisma.recordingSchedule.findMany({
-    where: { channelId, status: { in: ['pending', 'recording'] }, programId: { in: programIds } },
-    include: {
-      rule: { select: { marginStartMinutes: true, marginEndMinutes: true } },
-      recording: { select: { startedAt: true } }
-    }
-  })
-}
-
-/** Returns true when the schedule was a pending row that has just been claimed for recording. */
-async function updatePendingSchedule(sched: TrackedSchedule, prog: NormalizedProgram, start: Date, end: Date) {
-  if (
-    start.getTime() === sched.startAt.getTime() &&
-    end.getTime() === sched.endAt.getTime() &&
-    prog.title === sched.title
-  ) {
-    return false
-  }
-  const rows = await prisma.recordingSchedule.updateManyAndReturn({
-    where: { id: sched.id, status: 'pending', updatedAt: sched.updatedAt },
-    data: { title: prog.title, startAt: start, endAt: end },
-    select: SCHEDULE_SELECT
-  })
-  const updated = rows[0]
-  if (updated) {
-    resyncScheduleTimer(updated)
-    emitRecordingEvent({ type: 'schedule-updated', scheduleId: updated.id, status: 'pending' })
-    return false
-  }
-  return isRecordingActive(sched.id)
-}
-
-async function updateActiveRecording(sched: TrackedSchedule, prog: NormalizedProgram, nextEndAt: Date): Promise<void> {
-  const startedAt = sched.recording?.startedAt ?? sched.startAt
-  const effective = resolveActiveEndAt(sched.endAt, nextEndAt, startedAt, Date.now())
-  if (effective.getTime() !== nextEndAt.getTime() && nextEndAt.getTime() < sched.endAt.getTime()) {
-    epgLogger.warn(
-      { scheduleId: sched.id, endAt: sched.endAt, proposedEndAt: nextEndAt },
-      'rejected EPG shortening of an active recording'
-    )
-  }
-  if (effective.getTime() === sched.endAt.getTime() && prog.title === sched.title) return
-  const ext = extendActiveRecording(sched.id, effective, prog.title)
-  if (!ext.ok) return
-  const res = await prisma.recordingSchedule.updateMany({
-    where: { id: sched.id, status: 'recording' },
-    data: { endAt: ext.effectiveEndAt, title: prog.title }
-  })
-  if (res.count > 0) emitRecordingEvent({ type: 'schedule-updated', scheduleId: sched.id, status: 'recording' })
-}
-
-/** Propagate EPG time shifts (e.g. baseball overtime) to pending and active schedules. Caller holds the lock. */
-async function propagateScheduleChanges(channelId: string, byProgramId: Map<string, NormalizedProgram>) {
-  const schedules = await loadTrackedSchedules(channelId, [...byProgramId.keys()])
-  for (const sched of schedules) {
-    const prog = byProgramId.get(sched.programId)
-    if (!prog || sched.customTime) continue
-    if (prog.endAt.getTime() <= prog.startAt.getTime()) continue
-    const marginStartSec = sched.rule ? sched.rule.marginStartMinutes * 60 : sched.marginStartSec
-    const marginEndSec = sched.rule ? sched.rule.marginEndMinutes * 60 : sched.marginEndSec
-    const nextStartAt = new Date(prog.startAt.getTime() - marginStartSec * 1000)
-    const nextEndAt = new Date(prog.endAt.getTime() + marginEndSec * 1000)
-    try {
-      const nowRecording =
-        sched.status === 'recording' || (await updatePendingSchedule(sched, prog, nextStartAt, nextEndAt))
-      if (nowRecording) await updateActiveRecording(sched, prog, nextEndAt)
-    } catch (err) {
-      epgLogger.warn({ scheduleId: sched.id, err }, 'failed to propagate EPG change to schedule')
-    }
-  }
-}
-
-async function cancelVanishedSchedules(channelId: string, staleProgramIds: string[]): Promise<void> {
-  if (staleProgramIds.length === 0) return
-  const cancelled = await prisma.recordingSchedule.updateManyAndReturn({
-    where: { channelId, status: 'pending', customTime: false, programId: { in: staleProgramIds } },
-    data: { status: 'cancelled', failureReason: 'program_removed' },
-    select: { id: true }
-  })
-  for (const { id } of cancelled) {
-    cancelScheduleTimer(id)
-    emitRecordingEvent({ type: 'schedule-updated', scheduleId: id, status: 'cancelled' })
-  }
-  if (cancelled.length > 0) epgLogger.info({ channelId, count: cancelled.length }, 'cancelled vanished programs')
-}
-
 async function syncChannel(mirakurunId: number): Promise<number> {
   await waitForRecordingRecovery()
+  const gen = getLeaderGeneration()
+  assertEpgLeader(gen)
   const programs = await mirakcClient.listPrograms(mirakurunId)
   const channelId = String(mirakurunId)
   const now = new Date()
@@ -252,6 +122,7 @@ async function syncChannel(mirakurunId: number): Promise<number> {
     )
   }
 
+  assertEpgLeader(gen)
   const staleProgramIds = await prisma.$transaction(async (tx) => {
     await upsertPrograms(tx, normalized, now)
     if (!pruneAllowed || !maxIncomingEndAt) return []
@@ -267,12 +138,70 @@ async function syncChannel(mirakurunId: number): Promise<number> {
 
   if (normalized.length > 0 || staleProgramIds.length > 0) {
     await withRuleMatcherLock(async () => {
+      assertEpgLeader(gen) // the lock wait may have outlived our leadership
       if (normalized.length > 0) await propagateScheduleChanges(channelId, new Map(normalized.map((p) => [p.id, p])))
       await cancelVanishedSchedules(channelId, staleProgramIds)
     })
   }
 
   return normalized.length
+}
+
+// ---------------------------------------------------------------------------
+// Per-service single-flight + dirty-rerun mutex (shared by full sync and mirakc SSE sync)
+// ---------------------------------------------------------------------------
+
+const inFlightByChannel = new Map<number, Promise<number>>()
+const dirtyChannels = new Set<number>()
+
+/**
+ * Serialize EPG syncs of one mirakc service (`service.id`, i.e. the Mirakurun service id). A call
+ * arriving while a sync of the same service runs marks it dirty and shares the in-flight promise;
+ * the runner then performs one more pass, so every caller's resolution reflects a pass that began
+ * after its request. Resolves with the last pass's upserted count; rejects with the last pass's error.
+ */
+export function syncChannelSerialized(mirakurunId: number): Promise<number> {
+  const running = inFlightByChannel.get(mirakurunId)
+  if (running) {
+    dirtyChannels.add(mirakurunId)
+    return running
+  }
+  const run = (async () => {
+    try {
+      for (;;) {
+        dirtyChannels.delete(mirakurunId)
+        let outcome: { ok: true; count: number } | { ok: false; err: unknown }
+        try {
+          outcome = { ok: true, count: await syncChannel(mirakurunId) }
+        } catch (err) {
+          outcome = { ok: false, err }
+        }
+        if (dirtyChannels.has(mirakurunId)) continue
+        if (!outcome.ok) throw outcome.err
+        return outcome.count
+      }
+    } finally {
+      inFlightByChannel.delete(mirakurunId)
+      dirtyChannels.delete(mirakurunId)
+    }
+  })()
+  inFlightByChannel.set(mirakurunId, run)
+  return run
+}
+
+/**
+ * Sync one service's programs (mirakc SSE `epg.programs-updated`). Does NOT emit `epg-synced` and
+ * does NOT run the rule matcher: the SSE subscriber coalesces both across services.
+ */
+export async function syncServicePrograms(serviceId: number): Promise<{ upserted: number }> {
+  return { upserted: await syncChannelSerialized(serviceId) }
+}
+
+/** Resolves once every in-flight per-service sync has settled (graceful shutdown). */
+export async function waitForEpgSyncsIdle(): Promise<void> {
+  while (inFlightByChannel.size > 0) {
+    await Promise.allSettled([...inFlightByChannel.values()])
+  }
 }
 
 let activeSyncPromise: Promise<{ upserted: number; deleted: number; failedChannels: string[] }> | null = null
@@ -285,13 +214,15 @@ export async function syncAllPrograms(): Promise<{
   if (activeSyncPromise) return activeSyncPromise
 
   activeSyncPromise = (async () => {
+    const gen = getLeaderGeneration()
+    assertEpgLeader(gen)
     const services = await mirakcClient.listServices()
     const failedChannels: string[] = []
     let upserted = 0
 
     await withConcurrency(services, CONCURRENCY, async (service) => {
       try {
-        const count = await syncChannel(service.id)
+        const count = await syncChannelSerialized(service.id)
         upserted += count
       } catch (err) {
         const channelId = String(service.id)
@@ -301,6 +232,7 @@ export async function syncAllPrograms(): Promise<{
     })
 
     // Remove programs that ended more than 24 hours ago
+    assertEpgLeader(gen)
     const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000)
     const { count: deleted } = await prisma.program.deleteMany({
       where: { endAt: { lt: cutoff } }
@@ -374,4 +306,5 @@ export async function stopEpgSyncScheduler(): Promise<void> {
   if (_syncRunning !== null) {
     await _syncRunning
   }
+  await waitForEpgSyncsIdle()
 }

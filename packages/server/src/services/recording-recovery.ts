@@ -1,21 +1,27 @@
-// Single-instance advisory lock + idempotent startup crash recovery for recordings:
+// Idempotent startup crash recovery for recordings (file helpers live in recording-recovery-files.ts):
 // adopt pre-committed final files, resume still-on-air broadcasts in place (status stays
 // 'recording'), salvage ended `.tmp.ts` files, reconcile orphan rows, and sweep temp files safely.
 
-import { readdir, realpath, rename, rm, stat } from 'node:fs/promises'
-import path from 'node:path'
-import { env } from '@server/lib/config'
+import { stat } from 'node:fs/promises'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
-import { deriveFinalRecordingPath, RECORDING_MEDIA_EXT_RE, resolveSafeRecordingPath } from '@server/lib/recording-files'
+import { createAutoEncodeJobInTx } from '@server/services/encode-auto-enqueue'
+import { notifyEncodeJobEnqueued } from '@server/services/encode-hooks'
 import { enforceKeepLatestN } from '@server/services/recording-deletion'
 import { emitRecordingEvent } from '@server/services/recording-events'
-import { ensureRecordingThumbnail, isActiveTempFile } from '@server/services/recording-thumbnail'
+import {
+  listRecordingDir,
+  locateArtifacts,
+  type RecordingLike,
+  salvageArtifacts,
+  sweepTempFiles
+} from '@server/services/recording-recovery-files'
+import { ensureRecordingThumbnail } from '@server/services/recording-thumbnail'
 import { alignTsFileToPacketBoundary } from '@server/services/recording-writer'
+import { clampInt32 } from '@server/services/ts-packet-scanner'
+import { emitWebhook } from '@server/services/webhook-bus'
 
 export const MIN_CATCHUP_REMAINING_MS = 60_000
-const TMP_TS_RE = /\.tmp\.ts$/i
-const ANY_TMP_MEDIA_RE = /\.tmp\.(ts|mp4)$/i
 
 const recLogger = logger.child({ module: 'recording-recovery' })
 
@@ -25,8 +31,15 @@ const recLogger = logger.child({ module: 'recording-recovery' })
 
 export type RecoveryDb = Pick<typeof prisma, 'recordingSchedule' | 'recording' | '$transaction'>
 
-type ScheduleLike = { id: string; channelId: string; title: string; startAt: Date; ruleId: string | null }
-type RecordingLike = { id: string; startedAt: Date; filePath: string | null; tempFilePath: string | null }
+type ScheduleLike = {
+  id: string
+  channelId: string
+  title: string
+  startAt: Date
+  ruleId: string | null
+  /** Phase 2: non-null queues a post-recording encode atomically with completion. */
+  encodeProfileId?: string | null
+}
 
 export type ResumeTarget = {
   schedule: ScheduleLike & { endAt: Date }
@@ -42,87 +55,6 @@ export type RecoveryDeps = {
 }
 
 export type RecoverySummary = { adopted: number; resumed: number; salvaged: number; failed: number; orphans: number }
-
-type Artifacts = { finalPath: string | null; tmpPath: string | null }
-
-// ---------------------------------------------------------------------------
-// File helpers
-// ---------------------------------------------------------------------------
-
-async function listRecordingDir(): Promise<string[]> {
-  try {
-    return await readdir(env.RECORDINGS_DIR)
-  } catch {
-    return []
-  }
-}
-
-/** Locate a schedule's final file (checked first) and `.tmp.ts`, via DB paths then the legacy `_<id8>_` glob. */
-async function locateArtifacts(scheduleId: string, rec: RecordingLike | null, entries: string[]): Promise<Artifacts> {
-  const tag = `_${scheduleId.slice(0, 8)}_`
-  const legacy = entries.filter((n) => n.includes(tag)).map((n) => path.join(env.RECORDINGS_DIR, n))
-  const finals = [
-    rec?.filePath ?? null,
-    rec?.tempFilePath ? deriveFinalRecordingPath(rec.tempFilePath) : null,
-    ...legacy.filter((p) => RECORDING_MEDIA_EXT_RE.test(p) && !ANY_TMP_MEDIA_RE.test(p))
-  ]
-  let finalPath: string | null = null
-  for (const candidate of new Set(finals)) {
-    if (!candidate || ANY_TMP_MEDIA_RE.test(candidate)) continue
-    const safe = await resolveSafeRecordingPath(candidate, {
-      allowedExts: RECORDING_MEDIA_EXT_RE,
-      requireNonEmpty: true
-    })
-    if (safe && !ANY_TMP_MEDIA_RE.test(safe)) {
-      finalPath = safe
-      break
-    }
-  }
-  let tmpPath: string | null = null
-  for (const candidate of new Set([rec?.tempFilePath ?? null, ...legacy.filter((p) => TMP_TS_RE.test(p))])) {
-    if (!candidate) continue
-    const safe = await resolveSafeRecordingPath(candidate, { allowedExts: TMP_TS_RE })
-    if (safe) {
-      tmpPath = safe
-      break
-    }
-  }
-  return { finalPath, tmpPath }
-}
-
-async function alignIfTs(filePath: string): Promise<number> {
-  if (/\.ts$/i.test(filePath)) return alignTsFileToPacketBoundary(filePath)
-  return (await stat(filePath)).size
-}
-
-/** Prefer an existing final file; else align + rename a non-empty `.tmp.ts`; else remove confirmed-empty tmp. */
-async function salvageArtifacts(art: Artifacts): Promise<{ path: string; size: number; adopted: boolean } | null> {
-  if (art.finalPath) {
-    try {
-      const size = await alignIfTs(art.finalPath)
-      if (size > 0) return { path: art.finalPath, size, adopted: true }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
-    }
-  }
-  if (art.tmpPath) {
-    let size: number
-    try {
-      size = await alignTsFileToPacketBoundary(art.tmpPath)
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
-      // Preserve the temp file on I/O errors — never unlink a potentially recoverable recording.
-      throw err
-    }
-    if (size > 0) {
-      const finalPath = deriveFinalRecordingPath(art.tmpPath)
-      await rename(art.tmpPath, finalPath)
-      return { path: finalPath, size, adopted: false }
-    }
-    await rm(art.tmpPath, { force: true }).catch(() => {})
-  }
-  return null
-}
 
 // ---------------------------------------------------------------------------
 // DB commit helpers
@@ -156,8 +88,9 @@ async function commitCompleted(
     endedAt,
     durationSec
   }
-  const [row, schedRes] = await db.$transaction([
-    db.recording.upsert({
+  // Completion + auto-encode intent commit atomically (a crash can't drop the queued encode).
+  const { row, schedCount, encodeJobId } = await db.$transaction(async (tx) => {
+    const row = await tx.recording.upsert({
       where: { scheduleId: sched.id },
       create: {
         scheduleId: sched.id,
@@ -169,14 +102,40 @@ async function commitCompleted(
         warningReason: opts.warning ?? 'server_restart'
       },
       update: { ...common, ...(opts.warning ? { isPartial: true, warningReason: opts.warning } : {}) }
-    }),
-    db.recordingSchedule.updateMany({
+    })
+    const schedRes = await tx.recordingSchedule.updateMany({
       where: { id: sched.id, status: { in: opts.scheduleFrom } },
       data: { status: 'completed', failureReason: null }
     })
-  ])
+    const encodeJobId = await createAutoEncodeJobInTx(tx, {
+      recordingId: row.id,
+      encodeProfileId: sched.encodeProfileId
+    })
+    return { row, schedCount: schedRes.count, encodeJobId }
+  })
   emitRecordingEvent({ type: 'status-changed', recordingId: row.id, status: 'completed' })
-  if (schedRes.count > 0) emitRecordingEvent({ type: 'schedule-updated', scheduleId: sched.id, status: 'completed' })
+  if (schedCount > 0) emitRecordingEvent({ type: 'schedule-updated', scheduleId: sched.id, status: 'completed' })
+  if (encodeJobId) notifyEncodeJobEnqueued()
+  // TS counters are the last persisted checkpoint (bytes after it were written before the crash and
+  // are not rescanned): upsert `update` never touches them, so they are preserved as-is.
+  emitWebhook({
+    event: 'recording_completed',
+    data: {
+      recordingId: row.id,
+      scheduleId: sched.id,
+      channelId: sched.channelId,
+      title: row.title,
+      startedAt: startedAt.toISOString(),
+      endedAt: endedAt.toISOString(),
+      durationSec,
+      sizeBytes: size,
+      isPartial: row.isPartial,
+      warningReason: row.warningReason,
+      dropCount: clampInt32(row.dropCount ?? 0),
+      errorCount: clampInt32(row.errorCount ?? 0),
+      scrambleCount: clampInt32(row.scrambleCount ?? 0)
+    }
+  })
   void ensureRecordingThumbnail(
     { id: row.id, filePath: finalPath, durationSec, status: 'completed', thumbnailUrl: null },
     { priority: 'background' }
@@ -185,25 +144,31 @@ async function commitCompleted(
 
 async function commitFailed(
   db: RecoveryDb,
-  scheduleId: string,
+  sched: Pick<ScheduleLike, 'id' | 'channelId' | 'title'>,
   recordingId: string | null,
   schedule: { status: 'failed' | 'cancelled'; failureReason: string | null } | null
 ): Promise<void> {
+  const scheduleId = sched.id
   const recordingOp = db.recording.updateMany({
     where: { scheduleId, status: { not: 'completed' } },
     data: { status: 'failed', filePath: null, tempFilePath: null, endedAt: new Date() }
   })
-  if (!schedule) {
+  let schedCount = 0
+  if (schedule) {
+    const [, schedRes] = await db.$transaction([
+      recordingOp,
+      db.recordingSchedule.updateMany({ where: { id: scheduleId, status: 'recording' }, data: schedule })
+    ])
+    schedCount = schedRes.count
+  } else {
     await recordingOp
-    if (recordingId) emitRecordingEvent({ type: 'status-changed', recordingId, status: 'failed' })
-    return
   }
-  const [, schedRes] = await db.$transaction([
-    recordingOp,
-    db.recordingSchedule.updateMany({ where: { id: scheduleId, status: 'recording' }, data: schedule })
-  ])
   if (recordingId) emitRecordingEvent({ type: 'status-changed', recordingId, status: 'failed' })
-  if (schedRes.count > 0) emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: schedule.status })
+  if (schedule && schedCount > 0) emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: schedule.status })
+  // `cancelled` is a user stop: never announced as a failure.
+  if (schedule?.status === 'cancelled') return
+  const ref = { recordingId, scheduleId, channelId: sched.channelId, title: sched.title }
+  emitWebhook({ event: 'recording_failed', data: { ...ref, reason: schedule?.failureReason ?? 'server_restart' } })
 }
 
 // ---------------------------------------------------------------------------
@@ -277,7 +242,7 @@ async function recoverSchedule(ctx: RecoveryCtx, s: StuckSchedule): Promise<void
     else ctx.summary.salvaged += 1
     return
   }
-  await commitFailed(db, s.id, rec?.id ?? null, { status: 'failed', failureReason: 'server_restart' })
+  await commitFailed(db, s, rec?.id ?? null, { status: 'failed', failureReason: 'server_restart' })
   ctx.summary.failed += 1
 }
 
@@ -293,34 +258,9 @@ async function reconcileOrphan(ctx: RecoveryCtx, r: OrphanRecording): Promise<vo
     })
     if (r.schedule.ruleId) ctx.retentionRules.add(r.schedule.ruleId)
   } else {
-    await commitFailed(ctx.db, r.scheduleId, r.id, null)
+    await commitFailed(ctx.db, r.schedule, r.id, null)
   }
   ctx.summary.orphans += 1
-}
-
-/** Remove abandoned `.tmp.jpg` and empty `.tmp.ts`; NEVER delete a non-empty temp recording. */
-async function sweepTempFiles(protectedTmp: Set<string>): Promise<void> {
-  const entries = await listRecordingDir()
-  const realDir = await realpath(env.RECORDINGS_DIR).catch(() => env.RECORDINGS_DIR)
-  for (const name of entries) {
-    const fullPath = path.join(env.RECORDINGS_DIR, name)
-    const realPath = path.join(realDir, name)
-    if (name.endsWith('.tmp.jpg')) {
-      if (isActiveTempFile(fullPath) || isActiveTempFile(realPath)) continue
-      await rm(fullPath, { force: true }).catch(() => {})
-      recLogger.info({ name }, 'removed leftover temporary thumbnail file')
-      continue
-    }
-    if (!ANY_TMP_MEDIA_RE.test(name) || protectedTmp.has(realPath) || protectedTmp.has(fullPath)) continue
-    const st = await stat(fullPath).catch(() => null)
-    if (!st?.isFile()) continue
-    if (st.size === 0) {
-      await rm(fullPath, { force: true }).catch(() => {})
-      recLogger.info({ name }, 'removed empty temporary recording file')
-    } else {
-      recLogger.warn({ name, size: st.size }, 'unreferenced non-empty temp recording left on disk')
-    }
-  }
 }
 
 export async function recoverCrashedRecordings(deps: RecoveryDeps): Promise<RecoverySummary> {
@@ -385,7 +325,7 @@ export async function reconcileStoppedOrphan(scheduleId: string, db: RecoveryDb 
     })
     void enforceKeepLatestN(s.ruleId).catch((err) => recLogger.warn({ scheduleId, err }, 'retention failed'))
   } else {
-    await commitFailed(db, s.id, rec?.id ?? null, { status: 'cancelled', failureReason: null })
+    await commitFailed(db, s, rec?.id ?? null, { status: 'cancelled', failureReason: null })
   }
   return true
 }
