@@ -1,10 +1,9 @@
-import { realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { zValidator } from '@hono/zod-validator'
 import type { AuthVariables } from '@server/lib/auth-middleware'
-import { env } from '@server/lib/config'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
+import { buildFileResponse, resolveSafeRecordingPath } from '@server/lib/recording-files'
 import {
   StartStreamRequestSchema,
   type StartStreamResponse,
@@ -34,73 +33,10 @@ const StartRecordingStreamParamSchema = z.object({
 
 const routeLogger = logger.child({ module: 'streams-route' })
 
-async function resolveSafeRecordingPath(filePath: string): Promise<string | null> {
-  try {
-    const [realBase, realTarget] = await Promise.all([realpath(env.RECORDINGS_DIR), realpath(filePath)])
-    const prefix = realBase.endsWith(path.sep) ? realBase : `${realBase}${path.sep}`
-    if (!realTarget.startsWith(prefix)) {
-      return null
-    }
-    return realTarget
-  } catch {
-    return null
-  }
-}
-
 function segmentContentType(segment: string): string {
   if (segment === 'init.mp4') return 'video/mp4'
   if (segment.endsWith('.m4s')) return 'video/iso.segment'
   return 'video/mp2t'
-}
-
-function buildFileResponse(file: ReturnType<typeof Bun.file>, contentType: string, rangeHeader?: string): Response {
-  const size = file.size
-  const baseHeaders: Record<string, string> = {
-    'Content-Type': contentType,
-    'Accept-Ranges': 'bytes',
-    'Cache-Control': 'private, max-age=6',
-    'Referrer-Policy': 'no-referrer'
-  }
-
-  if (rangeHeader && size > 0) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim())
-    if (match) {
-      const startStr = match[1] ?? ''
-      const endStr = match[2] ?? ''
-      let start: number
-      let end: number
-      if (startStr === '' && endStr !== '') {
-        const suffix = Number.parseInt(endStr, 10)
-        start = Math.max(0, size - suffix)
-        end = size - 1
-      } else {
-        start = Number.parseInt(startStr, 10)
-        end = endStr !== '' ? Math.min(size - 1, Number.parseInt(endStr, 10)) : size - 1
-      }
-      if (!Number.isNaN(start) && !Number.isNaN(end) && start >= 0 && start <= end && end < size) {
-        const chunk = file.slice(start, end + 1)
-        return new Response(chunk, {
-          status: 206,
-          headers: {
-            ...baseHeaders,
-            'Content-Range': `bytes ${start}-${end}/${size}`,
-            'Content-Length': String(end - start + 1)
-          }
-        })
-      }
-      return new Response(null, {
-        status: 416,
-        headers: { 'Content-Range': `bytes */${size}` }
-      })
-    }
-  }
-
-  return new Response(file, {
-    headers: {
-      ...baseHeaders,
-      'Content-Length': String(size)
-    }
-  })
 }
 
 const streamsRoute = new Hono<{ Variables: AuthVariables }>()
@@ -114,7 +50,11 @@ const streamsRoute = new Hono<{ Variables: AuthVariables }>()
       const auth = c.get('auth')
 
       try {
-        const { sessionId, playlistUrl, mode: resolvedMode } = await streamManager.acquireLive(
+        const {
+          sessionId,
+          playlistUrl,
+          mode: resolvedMode
+        } = await streamManager.acquireLive(
           channelId,
           codec,
           quality,
@@ -187,6 +127,15 @@ const streamsRoute = new Hono<{ Variables: AuthVariables }>()
 
       return c.json(body, 201)
     } catch (err) {
+      const raw = err instanceof Error ? err.message : ''
+      if (raw === 'max_vod_sessions_reached') {
+        routeLogger.warn({ recordingId }, 'maximum concurrent VOD transcodes reached')
+        return c.json(
+          { error: { code: 'STREAM_START_FAILED', message: 'maximum concurrent recording playbacks reached' } },
+          503,
+          { 'Retry-After': '5' }
+        )
+      }
       routeLogger.error({ recordingId, err }, 'failed to start recording stream')
       return c.json({ error: { code: 'STREAM_START_FAILED', message: 'failed to start recording stream' } }, 503, {
         'Retry-After': '2'
@@ -224,10 +173,10 @@ const streamsRoute = new Hono<{ Variables: AuthVariables }>()
       }
     })
   })
-  .get('/:sessionId/stream.ts', zValidator('param', SessionParamSchema), (c) => {
+  .get('/:sessionId/stream.ts', zValidator('param', SessionParamSchema), async (c) => {
     const { sessionId } = c.req.valid('param')
-    const handle = streamManager.getSessionHandle(sessionId)
-    if (!handle || !handle.mpegts) {
+    const handle = await streamManager.resolveOrReviveSessionHandle(sessionId)
+    if (!handle?.mpegts) {
       return c.json({ error: { code: 'SESSION_NOT_FOUND', message: 'mpegts stream session not found' } }, 404)
     }
 
@@ -244,7 +193,7 @@ const streamsRoute = new Hono<{ Variables: AuthVariables }>()
   .get('/:sessionId/playlist.m3u8', zValidator('param', SessionParamSchema), async (c) => {
     const { sessionId } = c.req.valid('param')
 
-    const handle = streamManager.getSessionHandle(sessionId)
+    const handle = await streamManager.resolveOrReviveSessionHandle(sessionId)
     if (!handle) {
       return c.json({ error: { code: 'SESSION_NOT_FOUND', message: 'stream session not found' } }, 404)
     }
@@ -299,7 +248,7 @@ const streamsRoute = new Hono<{ Variables: AuthVariables }>()
   .get('/:sessionId/:segment', zValidator('param', SegmentParamSchema), async (c) => {
     const { sessionId, segment } = c.req.valid('param')
 
-    const handle = streamManager.getSessionHandle(sessionId)
+    const handle = await streamManager.resolveOrReviveSessionHandle(sessionId)
     if (!handle) {
       return c.json({ error: { code: 'SESSION_NOT_FOUND', message: 'stream session not found' } }, 404)
     }
@@ -334,12 +283,20 @@ const streamsRoute = new Hono<{ Variables: AuthVariables }>()
       })
     }
 
-    const file = Bun.file(path.join(handle.outputDir, segment))
-    if (!(await file.exists())) {
+    const filePath = path.join(handle.outputDir, segment)
+    if (!(await Bun.file(filePath).exists())) {
       return c.json({ error: { code: 'SEGMENT_NOT_FOUND', message: 'segment not found' } }, 404)
     }
 
-    return buildFileResponse(file, segmentContentType(segment), c.req.header('range'))
+    handle.touch()
+    const ifRange = c.req.header('if-range')
+    const res = await buildFileResponse(filePath, segmentContentType(segment), c.req.header('range'), {
+      cacheControl: 'private, max-age=6',
+      headOnly: c.req.method === 'HEAD',
+      ...(ifRange !== undefined ? { ifRangeHeader: ifRange } : {})
+    })
+    res.headers.set('Referrer-Policy', 'no-referrer')
+    return res
   })
 
 export default streamsRoute

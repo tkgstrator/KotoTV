@@ -174,6 +174,9 @@ function makeDummyRecordings(): Recording[] {
       durationSec: p.minutes * 60,
       thumbnailUrl: null,
       status: 'completed',
+      protected: false,
+      isPartial: false,
+      warningReason: null,
       createdAt: createdAt.toISOString(),
       updatedAt: endedAt.toISOString()
     } satisfies Recording

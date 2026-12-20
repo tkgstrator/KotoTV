@@ -1,15 +1,25 @@
 // In-memory MPEG-TS broadcast hub (KonomiTV-style direct MPEG-TS streaming).
 // Reads transcoded MPEG-TS chunks from a single FFmpeg stdout and fans out to
-// all connected HTTP clients (`mpegts.js`) with minimal buffering.
+// all connected HTTP clients (`mpegts.js`) with bounded per-subscriber buffering.
+
+import { logger } from '@server/lib/logger'
 
 const RING_MAX_BYTES = 512 * 1024
 const READY_MIN_BYTES = 16 * 1024
 const TS_PACKET_SIZE = 188
 const TS_SYNC_BYTE = 0x47
+const INITIAL_TAIL_BYTES = 64 * 1024
+const ACTIVITY_INTERVAL_MS = 5_000
+
+/** Default per-subscriber queue capacity before a stalled viewer is dropped. */
+export const DEFAULT_SUBSCRIBER_HIGH_WATER_BYTES = 4 * 1024 * 1024
+
+const hubLogger = logger.child({ module: 'mpegts-hub' })
 
 type ClientSink = {
   controller: ReadableStreamDefaultController<Uint8Array>
   closed: boolean
+  activityTimer: ReturnType<typeof setInterval> | null
 }
 
 export class MpegtsHub {
@@ -18,7 +28,21 @@ export class MpegtsHub {
   private ringBytes = 0
   private totalBytes = 0
   private closed = false
+  private droppedCount = 0
+  private readonly highWaterMarkBytes: number
   private readyWaiters = new Set<() => void>()
+
+  constructor(opts: { highWaterMarkBytes?: number } = {}) {
+    this.highWaterMarkBytes = opts.highWaterMarkBytes ?? DEFAULT_SUBSCRIBER_HIGH_WATER_BYTES
+  }
+
+  getSubscriberCount(): number {
+    return this.clients.size
+  }
+
+  getDroppedCount(): number {
+    return this.droppedCount
+  }
 
   push(chunk: Uint8Array): void {
     if (this.closed || chunk.length === 0) return
@@ -35,14 +59,17 @@ export class MpegtsHub {
 
     for (const sink of [...this.clients]) {
       if (sink.closed) {
-        this.clients.delete(sink)
+        this.dropSink(sink)
+        continue
+      }
+      if (this.isStalled(sink.controller, chunk.byteLength)) {
+        this.dropSlow(sink, chunk.byteLength)
         continue
       }
       try {
         sink.controller.enqueue(chunk)
       } catch {
-        sink.closed = true
-        this.clients.delete(sink)
+        this.dropSink(sink)
       }
     }
 
@@ -56,14 +83,7 @@ export class MpegtsHub {
     if (this.closed) return
     this.closed = true
     for (const sink of [...this.clients]) {
-      if (!sink.closed) {
-        sink.closed = true
-        try {
-          sink.controller.close()
-        } catch {
-          // ignore
-        }
-      }
+      this.dropSink(sink)
     }
     this.clients.clear()
     for (const fn of [...this.readyWaiters]) fn()
@@ -88,36 +108,75 @@ export class MpegtsHub {
   /** Create a ReadableStream for one HTTP viewer, starting from the latest aligned TS sync byte. */
   subscribe(onActivity?: () => void): ReadableStream<Uint8Array> {
     let sink: ClientSink | null = null
-    let activityTimer: ReturnType<typeof setInterval> | null = null
 
-    return new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        if (this.closed) {
-          controller.close()
-          return
-        }
-        // Send a short aligned tail (latest ~64KB) so mpegts.js locks onto PAT/PMT quickly
-        const initial = this.alignedTail(64 * 1024)
-        if (initial && initial.length > 0) {
-          controller.enqueue(initial)
-        }
-        sink = { controller, closed: false }
-        this.clients.add(sink)
-        if (onActivity) {
-          activityTimer = setInterval(onActivity, 5_000)
+    return new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          if (this.closed) {
+            controller.close()
+            return
+          }
+          const newSink: ClientSink = { controller, closed: false, activityTimer: null }
+          // Send a short aligned tail so mpegts.js locks onto PAT/PMT quickly.
+          const initial = this.alignedTail(INITIAL_TAIL_BYTES)
+          if (initial && initial.length > 0) {
+            if (this.isStalled(controller, initial.byteLength)) {
+              // Budget cannot even hold the replay tail: reject this viewer immediately.
+              this.droppedCount += 1
+              hubLogger.warn({ tailBytes: initial.byteLength }, 'rejecting MPEG-TS subscriber: tail exceeds budget')
+              controller.error(new Error('slow_consumer'))
+              return
+            }
+            controller.enqueue(initial)
+          }
+          sink = newSink
+          this.clients.add(newSink)
+          if (onActivity) {
+            newSink.activityTimer = setInterval(onActivity, ACTIVITY_INTERVAL_MS)
+          }
+        },
+        cancel: () => {
+          if (sink) this.dropSink(sink)
         }
       },
-      cancel: () => {
-        if (activityTimer !== null) {
-          clearInterval(activityTimer)
-          activityTimer = null
-        }
-        if (sink) {
-          sink.closed = true
-          this.clients.delete(sink)
-        }
-      }
-    })
+      new ByteLengthQueuingStrategy({ highWaterMark: this.highWaterMarkBytes })
+    )
+  }
+
+  /** True when the subscriber queue cannot accept `bytes` more without exceeding its high-water mark. */
+  private isStalled(controller: ReadableStreamDefaultController<Uint8Array>, bytes: number): boolean {
+    return (controller.desiredSize ?? 0) < bytes
+  }
+
+  private dropSlow(sink: ClientSink, chunkBytes: number): void {
+    this.droppedCount += 1
+    hubLogger.warn(
+      {
+        subscriberCount: this.clients.size - 1,
+        desiredSize: sink.controller.desiredSize,
+        chunkBytes
+      },
+      'dropping slow MPEG-TS subscriber'
+    )
+    // error() (not close()) discards queued bytes immediately and aborts the stalled HTTP response.
+    this.dropSink(sink, new Error('slow_consumer'))
+  }
+
+  /** Remove a subscriber, clear its activity timer, and end its stream (error if `err`, clean EOF otherwise). */
+  private dropSink(sink: ClientSink, err?: Error): void {
+    if (sink.activityTimer !== null) {
+      clearInterval(sink.activityTimer)
+      sink.activityTimer = null
+    }
+    this.clients.delete(sink)
+    if (sink.closed) return
+    sink.closed = true
+    try {
+      if (err) sink.controller.error(err)
+      else sink.controller.close()
+    } catch {
+      // stream already cancelled/errored
+    }
   }
 
   private alignedTail(maxBytes: number): Uint8Array | null {
@@ -125,7 +184,8 @@ export class MpegtsHub {
     const selected: Uint8Array[] = []
     let bytes = 0
     for (let i = this.ringChunks.length - 1; i >= 0; i--) {
-      const c = this.ringChunks[i]!
+      const c = this.ringChunks[i]
+      if (!c) continue
       selected.unshift(c)
       bytes += c.length
       if (bytes >= maxBytes) break

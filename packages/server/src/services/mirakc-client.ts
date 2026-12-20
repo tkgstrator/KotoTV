@@ -1,6 +1,9 @@
 import { env } from '@server/lib/config'
 import { logger } from '@server/lib/logger'
 import type { MirakcProgram, MirakcService } from '@server/schemas/channel.dto'
+import { buildMockPrograms, MOCK_SERVICES, MOCK_TUNERS, openMockStream } from '@server/services/mirakc-mock'
+
+export type ChannelType = 'GR' | 'BS' | 'CS' | 'SKY'
 
 export class MirakcError extends Error {
   constructor(
@@ -22,66 +25,6 @@ export function assertValidChannelId(channelId: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Mock fixture — plausible Japanese broadcast lineup (MIRAKC_MOCK_STREAM=true only)
-// ---------------------------------------------------------------------------
-
-const MOCK_SERVICES: MirakcService[] = [
-  // GR (地上波)
-  { id: 1024, serviceId: 1024, networkId: 32736, type: 1, name: 'NHK総合', channel: { type: 'GR', channel: '27' } },
-  { id: 1025, serviceId: 1025, networkId: 32736, type: 1, name: 'NHKEテレ', channel: { type: 'GR', channel: '26' } },
-  { id: 1026, serviceId: 1026, networkId: 32736, type: 1, name: '日テレ', channel: { type: 'GR', channel: '25' } },
-  { id: 1027, serviceId: 1027, networkId: 32736, type: 1, name: 'TBS', channel: { type: 'GR', channel: '22' } },
-  { id: 1028, serviceId: 1028, networkId: 32736, type: 1, name: 'フジテレビ', channel: { type: 'GR', channel: '21' } },
-  { id: 1029, serviceId: 1029, networkId: 32736, type: 1, name: 'テレビ朝日', channel: { type: 'GR', channel: '24' } },
-  { id: 1030, serviceId: 1030, networkId: 32736, type: 1, name: 'テレビ東京', channel: { type: 'GR', channel: '23' } },
-  { id: 1031, serviceId: 1031, networkId: 32736, type: 1, name: 'TOKYO MX', channel: { type: 'GR', channel: '20' } },
-  // BS
-  { id: 400101, serviceId: 101, networkId: 4, type: 1, name: 'NHKBS', channel: { type: 'BS', channel: 'BS01_0' } },
-  { id: 400141, serviceId: 141, networkId: 4, type: 1, name: 'BS日テレ', channel: { type: 'BS', channel: 'BS13_0' } },
-  { id: 400151, serviceId: 151, networkId: 4, type: 1, name: 'BS朝日', channel: { type: 'BS', channel: 'BS15_0' } },
-  { id: 400161, serviceId: 161, networkId: 4, type: 1, name: 'BS-TBS', channel: { type: 'BS', channel: 'BS03_0' } },
-  { id: 400171, serviceId: 171, networkId: 4, type: 1, name: 'BSフジ', channel: { type: 'BS', channel: 'BS05_0' } },
-  { id: 400211, serviceId: 211, networkId: 4, type: 1, name: 'BS11', channel: { type: 'BS', channel: 'BS11_0' } },
-  // CS
-  { id: 6040, serviceId: 6040, networkId: 6, type: 1, name: 'CNNj', channel: { type: 'CS', channel: 'CS8' } },
-  { id: 6020, serviceId: 6020, networkId: 6, type: 1, name: 'アニマックス', channel: { type: 'CS', channel: 'CS6' } },
-  { id: 6030, serviceId: 6030, networkId: 6, type: 1, name: 'カートゥーンNW', channel: { type: 'CS', channel: 'CS7' } },
-  { id: 6090, serviceId: 6090, networkId: 6, type: 1, name: 'GAORA SPORTS', channel: { type: 'CS', channel: 'CS9' } }
-]
-
-const MOCK_PROGRAM_TITLES: Record<number, [string, string, string]> = {
-  1024: ['NHKニュース おはよう日本', '連続テレビ小説　あの頃の空', 'NHKニュース　正午'],
-  1025: ['Eテレ　にほんごであそぼ', 'バリバラ', '趣味の園芸'],
-  1026: ['ZIP!', '午前のニュース', 'ヒルナンデス！'],
-  1027: ['グッとラック！', 'ひるおび', 'Nスタ'],
-  1028: ['めざまし8', 'バイキングMORE', 'Live News イット！'],
-  1029: ['羽鳥慎一モーニングショー', 'グッドモーニング', 'スーパーJチャンネル'],
-  1030: ['モーサテ', 'ワールドビジネスサテライト', 'Newsモーニングサテライト'],
-  1031: ['MX NEWS ZERO', 'ゴールデンアワー', 'アニメ　機動戦士ガンダム'],
-  400101: ['BS1スペシャル', 'ドキュメンタリー　世界のリアル', 'NHKBS　映画劇場'],
-  400141: ['BS日テレ　ドラマ', '地球・ふしぎ大自然', '遠くへ行きたい'],
-  400151: ['BS朝日　歴史番組', 'テレメンタリー', 'BS朝日　洋画'],
-  400161: ['BS-TBS　音楽番組', '噂の東京マガジン', 'アニマックス特別枠'],
-  400171: ['BSフジ　プレミアム', 'プライムニュース', 'BSフジ　映画'],
-  400211: ['BS11　アニメ', 'BS11　ニュース', '偉大な映画遺産'],
-  6040: ['CNN NEWSROOM', 'WORLD SPORT', 'CNN INTERNATIONAL'],
-  6020: ['アニメ　鬼滅の刃', 'アニマックス映画劇場', 'アニメ　進撃の巨人'],
-  6030: ['トムとジェリー', 'カートゥーン特集', 'スターウォーズ アニメ'],
-  6090: ['プロ野球ダイジェスト', 'サッカー　Jリーグ', 'スポーツニュース']
-}
-
-function buildMockPrograms(serviceId: number): MirakcProgram[] {
-  const now = Date.now()
-  const oneHour = 60 * 60 * 1000
-  const titles = MOCK_PROGRAM_TITLES[serviceId] ?? ['番組A', '番組B', '番組C']
-  return [
-    { id: serviceId * 100 + 1, serviceId, startAt: now - oneHour, duration: oneHour, name: titles[0] },
-    { id: serviceId * 100 + 2, serviceId, startAt: now, duration: oneHour, name: titles[1] },
-    { id: serviceId * 100 + 3, serviceId, startAt: now + oneHour, duration: oneHour, name: titles[2] }
-  ]
-}
-
-// ---------------------------------------------------------------------------
 // Live fetch helpers
 // ---------------------------------------------------------------------------
 
@@ -93,88 +36,6 @@ async function fetchWithTimeout(url: string, timeoutMs = 5_000): Promise<Respons
   } finally {
     clearTimeout(timer)
   }
-}
-
-// ---------------------------------------------------------------------------
-// Synthetic MPEG-TS source (MIRAKC_MOCK_STREAM=true only)
-// ---------------------------------------------------------------------------
-
-async function openMockStream(
-  channelId: string
-): Promise<{ stream: ReadableStream<Uint8Array>; cancel: () => Promise<void> }> {
-  const args = [
-    '-re',
-    '-f',
-    'lavfi',
-    '-i',
-    'testsrc2=size=1280x720:rate=30,format=yuv420p',
-    '-f',
-    'lavfi',
-    '-i',
-    'sine=frequency=1000:sample_rate=48000',
-    '-c:v',
-    'libx264',
-    '-preset',
-    'ultrafast',
-    '-tune',
-    'zerolatency',
-    '-b:v',
-    '2M',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '128k',
-    '-f',
-    'mpegts',
-    '-'
-  ]
-
-  const proc = Bun.spawn(['ffmpeg', ...args], {
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe'
-  })
-
-  logger.info({ module: 'mirakc-client', mock: true, channelId }, 'synthetic TS source')
-
-  ;(async () => {
-    const childLogger = logger.child({ module: 'mirakc-client', mock: true, channelId })
-    const reader = (proc.stderr as ReadableStream<Uint8Array>).getReader()
-    const decoder = new TextDecoder()
-    try {
-      while (true) {
-        const { value, done } = await reader.read()
-        if (done) break
-        childLogger.debug(decoder.decode(value, { stream: true }))
-      }
-    } catch {
-      // stream closed
-    }
-  })()
-
-  const stream = proc.stdout as ReadableStream<Uint8Array>
-
-  const cancel = async (): Promise<void> => {
-    try {
-      proc.kill('SIGTERM')
-    } catch {
-      // already exited
-    }
-    const exitedEarly = await Promise.race([
-      proc.exited.then(() => true),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1_500))
-    ])
-    if (!exitedEarly) {
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        // already dead
-      }
-      await proc.exited.catch(() => {})
-    }
-  }
-
-  return { stream, cancel }
 }
 
 // ---------------------------------------------------------------------------
@@ -398,14 +259,17 @@ export const mirakcClient = {
   },
 
   /**
-   * Return the total number of available tuners reported by mirakc `/api/tuners`.
-   * Never fabricates a fallback count when mirakc explicitly reports 0 tuners.
+   * Physical tuner inventory from mirakc `/api/tuners`, in mirakc's own (first-fit) order.
+   * Zero-type-mask tuners are excluded so they never count as usable capacity.
+   * Returns `null` when mirakc is unreachable and no usable cache exists — callers must then skip
+   * conflict pruning rather than guess a tuner count.
    */
-  async getAvailableTunerCount(): Promise<number> {
-    if (_cachedTunerTotal !== null && Date.now() - _cachedTunerTotal.at < 60_000) {
-      return _cachedTunerTotal.value
+  async getTunerInventory(): Promise<TunerInventory | null> {
+    if (inventoryOverride) return inventoryOverride.value
+    const now = Date.now()
+    if (inventoryCache && now - inventoryCache.at < INVENTORY_FRESH_MS) {
+      return { tuners: inventoryCache.tuners, stale: false }
     }
-
     try {
       const res = await fetchWithTimeout(`${env.MIRAKC_URL}/api/tuners`, 5_000)
       if (!res.ok) {
@@ -413,18 +277,117 @@ export const mirakcClient = {
         throw new MirakcError(res.status, `tuners ${res.status}`)
       }
       const data: unknown = await res.json()
-      if (!Array.isArray(data)) {
-        throw new MirakcError(200, 'unexpected tuners shape')
+      if (!Array.isArray(data)) throw new MirakcError(200, 'unexpected tuners shape')
+      const tuners = parseTuners(data)
+      inventoryCache = { tuners, at: Date.now() }
+      return { tuners, stale: false }
+    } catch (err) {
+      if (inventoryCache && now - inventoryCache.at < INVENTORY_STALE_MS) {
+        logger.warn({ module: 'mirakc-client', err }, 'tuner inventory unreachable, using stale cache')
+        return { tuners: inventoryCache.tuners, stale: true }
       }
-      const available = (data as Array<{ isAvailable?: unknown }>).filter((t) => t.isAvailable !== false).length
-      _cachedTunerTotal = { value: available, at: Date.now() }
-      return available
-    } catch {
-      logger.warn({ module: 'mirakc-client' }, 'cannot fetch tuner status, using cached or default')
-      if (_cachedTunerTotal !== null) return _cachedTunerTotal.value
-      return 2
+      if (env.MIRAKC_MOCK_STREAM) {
+        return {
+          tuners: MOCK_TUNERS.map((t) => ({ ...t, types: [...t.types], isAvailable: true, isFree: true })),
+          stale: false
+        }
+      }
+      logger.warn({ module: 'mirakc-client', err }, 'tuner inventory unavailable')
+      return null
     }
+  },
+
+  /**
+   * Map of service id (`String(svc.id)`, same as `RecordingSchedule.channelId`) to its broadcast
+   * type and mux key (`${type}:${channel}`). Services without channel metadata are omitted; callers
+   * fall back to `UNKNOWN` + `ch:<channelId>`. Returns an empty map when mirakc is unreachable.
+   */
+  async getChannelMuxMap(): Promise<Map<string, ServiceChannelMeta>> {
+    if (channelMapOverride) return channelMapOverride
+    const now = Date.now()
+    if (channelMapCache && now - channelMapCache.at < CHANNEL_MAP_FRESH_MS) return channelMapCache.map
+    try {
+      const services = await this.listServices()
+      const map = new Map<string, ServiceChannelMeta>()
+      for (const svc of services) {
+        const type = svc.channel?.type
+        const channel = svc.channel?.channel
+        if (!type || !VALID_TUNER_TYPES.has(type) || typeof channel !== 'string' || channel.length === 0) continue
+        map.set(String(svc.id), { type, muxKey: `${type}:${channel}` })
+      }
+      channelMapCache = { map, at: Date.now() }
+      return map
+    } catch (err) {
+      if (channelMapCache && now - channelMapCache.at < CHANNEL_MAP_STALE_MS) return channelMapCache.map
+      logger.warn({ module: 'mirakc-client', err }, 'channel mux map unavailable')
+      return new Map()
+    }
+  },
+
+  /** Alias kept for the design-doc name. */
+  getServiceChannelMap(): Promise<Map<string, ServiceChannelMeta>> {
+    return this.getChannelMuxMap()
   }
 }
 
-let _cachedTunerTotal: { value: number; at: number } | null = null
+// ---------------------------------------------------------------------------
+// Tuner inventory / channel map caches
+// ---------------------------------------------------------------------------
+
+export type MirakcTunerInfo = {
+  name: string
+  types: ChannelType[]
+  isAvailable: boolean
+  isFree: boolean
+}
+
+export type TunerInventory = { tuners: MirakcTunerInfo[]; stale: boolean }
+
+export type ServiceChannelMeta = { type: ChannelType; muxKey: string }
+
+const VALID_TUNER_TYPES: ReadonlySet<string> = new Set<ChannelType>(['GR', 'BS', 'CS', 'SKY'])
+const INVENTORY_FRESH_MS = 60_000
+const INVENTORY_STALE_MS = 10 * 60_000
+const CHANNEL_MAP_FRESH_MS = 5 * 60_000
+const CHANNEL_MAP_STALE_MS = 30 * 60_000
+
+let inventoryCache: { tuners: MirakcTunerInfo[]; at: number } | null = null
+let channelMapCache: { map: Map<string, ServiceChannelMeta>; at: number } | null = null
+let inventoryOverride: { value: TunerInventory | null } | null = null
+let channelMapOverride: Map<string, ServiceChannelMeta> | null = null
+
+function parseTuners(data: unknown[]): MirakcTunerInfo[] {
+  const tuners: MirakcTunerInfo[] = []
+  for (const raw of data) {
+    if (!raw || typeof raw !== 'object') continue
+    const t = raw as { name?: unknown; types?: unknown; isAvailable?: unknown; isFree?: unknown }
+    if (t.isAvailable === false) continue
+    const types = Array.isArray(t.types)
+      ? t.types.filter((x): x is ChannelType => typeof x === 'string' && VALID_TUNER_TYPES.has(x))
+      : []
+    if (types.length === 0) continue
+    tuners.push({
+      name: typeof t.name === 'string' ? t.name : `tuner-${tuners.length}`,
+      types: [...new Set(types)],
+      isAvailable: true,
+      isFree: t.isFree !== false
+    })
+  }
+  return tuners
+}
+
+/** Test hook: pin the inventory (`null` = mirakc unreachable). Pass `undefined` to clear. */
+export function _setTunerInventoryForTests(value: TunerInventory | null | undefined): void {
+  inventoryOverride = value === undefined ? null : { value }
+}
+
+/** Test hook: pin the channel mux map. Pass `null` to clear. */
+export function _setChannelMuxMapForTests(map: Map<string, ServiceChannelMeta> | null): void {
+  channelMapOverride = map
+}
+
+/** Test hook: drop cached inventory / channel map. */
+export function _resetMirakcCachesForTests(): void {
+  inventoryCache = null
+  channelMapCache = null
+}

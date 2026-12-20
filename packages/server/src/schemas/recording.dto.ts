@@ -30,8 +30,16 @@ export const RecordingSchema = z.object({
   durationSec: z.number().nullable(),
   thumbnailUrl: z.string().nullable(),
   status: RecordingStatusSchema,
+  /* Additive (Phase 1): older clients ignore unknown keys. */
+  protected: z.boolean(),
+  isPartial: z.boolean(),
+  warningReason: z.string().nullable(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime()
+})
+
+export const PatchRecordingSchema = z.object({
+  protected: z.boolean()
 })
 
 export const CreateRecordingScheduleSchema = z
@@ -83,6 +91,14 @@ export const RecordingEventSchema = z.discriminatedUnion('type', [
     type: z.literal('epg-synced'),
     upserted: z.number().int().nonnegative(),
     deleted: z.number().int().nonnegative()
+  }),
+  z.object({
+    type: z.literal('recording-updated'),
+    recordingId: z.string().uuid()
+  }),
+  z.object({
+    type: z.literal('recording-deleted'),
+    recordingId: z.string().uuid()
   })
 ])
 
@@ -90,6 +106,7 @@ export type ScheduleStatus = z.infer<typeof ScheduleStatusSchema>
 export type RecordingStatus = z.infer<typeof RecordingStatusSchema>
 export type RecordingSchedule = z.infer<typeof RecordingScheduleSchema>
 export type Recording = z.infer<typeof RecordingSchema>
+export type PatchRecording = z.infer<typeof PatchRecordingSchema>
 export type CreateRecordingSchedule = z.infer<typeof CreateRecordingScheduleSchema>
 export type RecordingListResponse = z.infer<typeof RecordingListResponseSchema>
 export type RecordingEvent = z.infer<typeof RecordingEventSchema>

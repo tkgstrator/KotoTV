@@ -3,7 +3,6 @@ import { expandGenreFilter } from '@server/lib/arib-genre'
 import { type AuthVariables, requireAdminIfEnforced } from '@server/lib/auth-middleware'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
-import { emitRecordingEvent } from '@server/routes/recordings'
 import {
   CreateRecordingRuleSchema,
   PreviewRecordingRuleRequestSchema,
@@ -12,12 +11,16 @@ import {
   RecordingRuleSchema,
   UpdateRecordingRuleSchema
 } from '@server/schemas/recording-rule.dto'
+import { emitRecordingEvent } from '@server/services/recording-events'
 import { cancelScheduleTimer } from '@server/services/recording-manager'
 import {
   buildProgramPrefilterWhere,
   compileSafeRuleRegex,
   matches,
-  runRuleMatcher
+  resolveConflictsUnlocked,
+  runRuleMatcher,
+  runRuleMatcherUnlocked,
+  withRuleMatcherLock
 } from '@server/services/rule-matcher'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
@@ -33,19 +36,9 @@ function validateRegexKeyword(keyword: string | null | undefined, mode: string |
   }
 }
 
-async function cancelPendingSchedulesForRule(ruleId: string): Promise<void> {
-  const pending = await prisma.recordingSchedule.findMany({
-    where: { ruleId, status: 'pending' },
-    select: { id: true }
-  })
-  if (pending.length === 0) return
-
-  const ids = pending.map((s) => s.id)
-  await prisma.recordingSchedule.updateMany({
-    where: { id: { in: ids }, status: 'pending' },
-    data: { status: 'cancelled' }
-  })
-  for (const id of ids) {
+/** Announce schedules a rule mutation just cancelled (only rows the CAS actually updated). */
+function announceCancelled(rows: ReadonlyArray<{ id: string }>): void {
+  for (const { id } of rows) {
     cancelScheduleTimer(id)
     emitRecordingEvent({ type: 'schedule-updated', scheduleId: id, status: 'cancelled' })
   }
@@ -236,48 +229,58 @@ const recordingRulesRoute = new Hono<{ Variables: AuthVariables }>()
     const { id } = c.req.valid('param')
     const body = c.req.valid('json')
 
-    const existing = await prisma.recordingRule.findUnique({ where: { id } })
-    if (!existing) throw new HTTPException(404, { message: 'recording rule not found' })
+    // One lock for update + cleanup (unlocked helpers inside: never nest withRuleMatcherLock).
+    const row = await withRuleMatcherLock(async () => {
+      const existing = await prisma.recordingRule.findUnique({ where: { id } })
+      if (!existing) throw new HTTPException(404, { message: 'recording rule not found' })
 
-    const nextKeyword = 'keyword' in body ? body.keyword : existing.keyword
-    const nextMode = body.keywordMode ?? existing.keywordMode
-    validateRegexKeyword(nextKeyword, nextMode)
+      const nextKeyword = 'keyword' in body ? body.keyword : existing.keyword
+      const nextMode = body.keywordMode ?? existing.keywordMode
+      validateRegexKeyword(nextKeyword, nextMode)
 
-    const row = await prisma.recordingRule.update({
-      where: { id },
-      data: {
-        ...(body.name !== undefined ? { name: body.name } : {}),
-        ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
-        ...('keyword' in body ? { keyword: body.keyword ?? null } : {}),
-        ...(body.keywordMode !== undefined ? { keywordMode: body.keywordMode as 'literal' | 'regex' } : {}),
-        ...(body.keywordTarget !== undefined
-          ? { keywordTarget: body.keywordTarget as 'title' | 'title_description' }
-          : {}),
-        ...('excludeKeyword' in body ? { excludeKeyword: body.excludeKeyword ?? null } : {}),
-        ...(body.channelIds !== undefined ? { channelIds: body.channelIds } : {}),
-        ...(body.genres !== undefined ? { genres: body.genres } : {}),
-        ...(body.dayOfWeek !== undefined ? { dayOfWeek: body.dayOfWeek } : {}),
-        ...('timeStartMinutes' in body ? { timeStartMinutes: body.timeStartMinutes ?? null } : {}),
-        ...('timeEndMinutes' in body ? { timeEndMinutes: body.timeEndMinutes ?? null } : {}),
-        ...(body.priority !== undefined ? { priority: body.priority } : {}),
-        ...(body.avoidDuplicates !== undefined ? { avoidDuplicates: body.avoidDuplicates } : {}),
-        ...(body.excludeReruns !== undefined ? { excludeReruns: body.excludeReruns } : {}),
-        ...(body.newOnly !== undefined ? { newOnly: body.newOnly } : {}),
-        ...(body.marginStartMinutes !== undefined ? { marginStartMinutes: body.marginStartMinutes } : {}),
-        ...(body.marginEndMinutes !== undefined ? { marginEndMinutes: body.marginEndMinutes } : {}),
-        ...(body.minDurationMinutes !== undefined ? { minDurationMinutes: body.minDurationMinutes } : {}),
-        ...(body.keepLatestN !== undefined ? { keepLatestN: body.keepLatestN } : {}),
-        ...('encodeProfileId' in body ? { encodeProfileId: body.encodeProfileId ?? null } : {})
-      }
-    })
-
-    if (body.enabled === false) {
-      await cancelPendingSchedulesForRule(id)
-    } else if (row.enabled) {
-      runRuleMatcher({ ruleIds: [id] }).catch((err) => {
-        logger.warn({ module: 'recording-rules', ruleId: id, err }, 'post-update matcher failed')
+      const row = await prisma.recordingRule.update({
+        where: { id },
+        data: {
+          ...(body.name !== undefined ? { name: body.name } : {}),
+          ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+          ...('keyword' in body ? { keyword: body.keyword ?? null } : {}),
+          ...(body.keywordMode !== undefined ? { keywordMode: body.keywordMode as 'literal' | 'regex' } : {}),
+          ...(body.keywordTarget !== undefined
+            ? { keywordTarget: body.keywordTarget as 'title' | 'title_description' }
+            : {}),
+          ...('excludeKeyword' in body ? { excludeKeyword: body.excludeKeyword ?? null } : {}),
+          ...(body.channelIds !== undefined ? { channelIds: body.channelIds } : {}),
+          ...(body.genres !== undefined ? { genres: body.genres } : {}),
+          ...(body.dayOfWeek !== undefined ? { dayOfWeek: body.dayOfWeek } : {}),
+          ...('timeStartMinutes' in body ? { timeStartMinutes: body.timeStartMinutes ?? null } : {}),
+          ...('timeEndMinutes' in body ? { timeEndMinutes: body.timeEndMinutes ?? null } : {}),
+          ...(body.priority !== undefined ? { priority: body.priority } : {}),
+          ...(body.avoidDuplicates !== undefined ? { avoidDuplicates: body.avoidDuplicates } : {}),
+          ...(body.excludeReruns !== undefined ? { excludeReruns: body.excludeReruns } : {}),
+          ...(body.newOnly !== undefined ? { newOnly: body.newOnly } : {}),
+          ...(body.marginStartMinutes !== undefined ? { marginStartMinutes: body.marginStartMinutes } : {}),
+          ...(body.marginEndMinutes !== undefined ? { marginEndMinutes: body.marginEndMinutes } : {}),
+          ...(body.minDurationMinutes !== undefined ? { minDurationMinutes: body.minDurationMinutes } : {}),
+          ...(body.keepLatestN !== undefined ? { keepLatestN: body.keepLatestN } : {}),
+          ...('encodeProfileId' in body ? { encodeProfileId: body.encodeProfileId ?? null } : {})
+        }
       })
-    }
+
+      if (!row.enabled) {
+        // Tagged so re-enabling the rule can restore exactly these schedules.
+        const cancelled = await prisma.recordingSchedule.updateManyAndReturn({
+          where: { ruleId: id, status: 'pending' },
+          data: { status: 'cancelled', failureReason: 'rule_disabled' },
+          select: { id: true }
+        })
+        announceCancelled(cancelled)
+        await resolveConflictsUnlocked()
+      } else {
+        // Re-match: revives rule_disabled / rule_narrowed rows, prunes newly-unmatched pending rows.
+        await runRuleMatcherUnlocked({ ruleIds: [id], pruneUnmatched: true })
+      }
+      return row
+    })
 
     return c.json(serializeRule(row))
   })
@@ -286,11 +289,22 @@ const recordingRulesRoute = new Hono<{ Variables: AuthVariables }>()
   .delete('/:id', zValidator('param', IdParamSchema), async (c) => {
     requireAdminIfEnforced(c)
     const { id } = c.req.valid('param')
-    const existing = await prisma.recordingRule.findUnique({ where: { id } })
-    if (!existing) throw new HTTPException(404, { message: 'recording rule not found' })
-
-    await cancelPendingSchedulesForRule(id)
-    await prisma.recordingRule.delete({ where: { id } })
+    await withRuleMatcherLock(async () => {
+      const cancelled = await prisma.$transaction(async (tx) => {
+        const existing = await tx.recordingRule.findUnique({ where: { id }, select: { id: true } })
+        if (!existing) throw new HTTPException(404, { message: 'recording rule not found' })
+        const rows = await tx.recordingSchedule.updateManyAndReturn({
+          where: { ruleId: id, status: 'pending' },
+          data: { status: 'cancelled', failureReason: 'rule_deleted' },
+          select: { id: true }
+        })
+        // onDelete: SetNull detaches every remaining schedule (history, recordings) from the rule.
+        await tx.recordingRule.delete({ where: { id } })
+        return rows
+      })
+      announceCancelled(cancelled)
+      await resolveConflictsUnlocked()
+    })
 
     return new Response(null, { status: 204 })
   })

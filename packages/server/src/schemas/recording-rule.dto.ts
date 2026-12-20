@@ -73,7 +73,22 @@ export const PreviewRecordingRuleResponseSchema = z.object({
   programs: z.array(ProgramSummaryForRuleSchema)
 })
 
-export const FailureReasonSchema = z.enum(['tuner_conflict', 'ffmpeg_exit', 'mirakc_unreachable', 'disk_full', 'other'])
+export const FailureReasonSchema = z.enum([
+  'tuner_conflict',
+  'ffmpeg_exit',
+  'mirakc_unreachable',
+  'disk_full',
+  'other',
+  'disk_error',
+  'stream_failed',
+  'stream_ended_early',
+  'server_restart',
+  'empty_recording',
+  'rule_disabled',
+  'rule_narrowed',
+  'rule_deleted',
+  'program_removed'
+])
 
 export type RuleKeywordMode = z.infer<typeof RuleKeywordModeSchema>
 export type RuleKeywordTarget = z.infer<typeof RuleKeywordTargetSchema>

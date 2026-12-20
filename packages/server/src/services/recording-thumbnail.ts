@@ -1,34 +1,52 @@
 // Recording thumbnail pipeline: on-demand + post-recording + startup backfill
-// JPEG extraction with single-flight dedupe, bounded priority queue, failure
-// cooldown, atomic writes and shutdown-safe FFmpeg process management.
+// JPEG extraction with single-flight dedupe, bounded priority queue (recording-thumbnail-queue),
+// failure cooldown, per-recording cancellation, atomic writes and shutdown-safe process management.
 
 import { randomBytes } from 'node:crypto'
-import { open, readdir, realpath, rename, rm, stat } from 'node:fs/promises'
-import path from 'node:path'
+import { readdir, rename, rm, stat } from 'node:fs/promises'
 import { env } from '@server/lib/config'
 import { buildThumbnailArgs } from '@server/lib/ffmpeg'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
-import { emitRecordingEvent } from '@server/routes/recordings'
+import { RECORDING_MEDIA_EXT_RE, resolveSafeRecordingPath, resolveSafeThumbnailPath } from '@server/lib/recording-files'
 import type { RecordingEvent } from '@server/schemas/recording.dto'
+import { emitRecordingEvent } from '@server/services/recording-events'
+import {
+  _resetThumbnailQueueForTests,
+  type AttemptResult,
+  acquireSlot,
+  isNonEmptyJpeg,
+  isThumbnailQueueStopped,
+  removeAllTempFiles,
+  runFfmpegAttempt,
+  setThumbnailQueueStopped,
+  type ThumbnailPriority,
+  type ThumbnailProcess,
+  terminateAllProcesses,
+  thumbnailQueueState,
+  trackTempFile,
+  untrackTempFile
+} from '@server/services/recording-thumbnail-queue'
+
+export {
+  isActiveTempFile,
+  type ThumbnailPriority,
+  type ThumbnailProcess
+} from '@server/services/recording-thumbnail-queue'
+export { resolveSafeThumbnailPath }
 
 const thumbLogger = logger.child({ module: 'recording-thumbnail' })
 
-const MAX_CONCURRENT_FFMPEG = 2
-const MAX_PENDING_QUEUE = 16
 const FFMPEG_TIMEOUT_MS = 15_000
-const KILL_ESCALATION_MS = 1_000
 const FAILURE_COOLDOWN_MS = 15 * 60 * 1000
 /** Cap on how long stopThumbnailService waits for in-flight work (server hard timeout is 15s). */
 const SHUTDOWN_WAIT_MS = 3_000
-const STDERR_RING_LINES = 20
-const RECORDING_EXT_RE = /\.(ts|mp4)$/i
+/** After cancelRecordingThumbnail, refuse new jobs for this recording for a while (deletion race). */
+const CANCEL_TOMBSTONE_MS = 60_000
 
 // ---------------------------------------------------------------------------
 // Types & injectable dependencies
 // ---------------------------------------------------------------------------
-
-export type ThumbnailPriority = 'interactive' | 'background'
 
 export interface ThumbnailRecordingInput {
   id: string
@@ -42,12 +60,6 @@ export interface EnsureThumbnailOptions {
   priority?: ThumbnailPriority
   /** Emit `thumbnail-ready` SSE after persisting (default true). */
   emitEvent?: boolean
-}
-
-export interface ThumbnailProcess {
-  readonly exited: Promise<number>
-  readonly stderr: ReadableStream<Uint8Array> | null | undefined
-  kill(signal?: NodeJS.Signals | number): void
 }
 
 type BackfillRow = ThumbnailRecordingInput
@@ -76,7 +88,6 @@ const defaultDeps: ThumbnailDeps = {
       orderBy: { startedAt: 'desc' },
       select: { id: true, filePath: true, durationSec: true, status: true, thumbnailUrl: true }
     }),
-  // Lazy wrapper: routes/recordings imports this module (import cycle).
   emit: (event) => emitRecordingEvent(event),
   ffmpegTimeoutMs: FFMPEG_TIMEOUT_MS
 }
@@ -87,21 +98,12 @@ let deps: ThumbnailDeps = defaultDeps
 // Module state
 // ---------------------------------------------------------------------------
 
-let stopped = false
 let shutdownController = new AbortController()
-const activeProcs = new Set<ThumbnailProcess>()
-const activeTempFiles = new Set<string>()
 const inFlight = new Map<string, Promise<string | null>>()
+const jobControllers = new Map<string, AbortController>()
+const cancelledUntil = new Map<string, number>()
 const failedCooldown = new Map<string, { until: number; size: number; mtimeMs: number }>()
 let backfillPromise: Promise<void> | null = null
-
-type Waiter = { priority: ThumbnailPriority; resolve: (release: (() => void) | null) => void }
-let runningJobs = 0
-const waitQueue: Waiter[] = []
-
-// ---------------------------------------------------------------------------
-// Paths
-// ---------------------------------------------------------------------------
 
 export function canonicalThumbnailUrl(recordingId: string, versionMs?: number): string {
   return versionMs
@@ -109,190 +111,28 @@ export function canonicalThumbnailUrl(recordingId: string, versionMs?: number): 
     : `/api/recordings/${recordingId}/thumbnail`
 }
 
-async function resolveContained(target: string): Promise<string | null> {
-  try {
-    const [realBase, realTarget] = await Promise.all([realpath(env.RECORDINGS_DIR), realpath(target)])
-    const prefix = realBase.endsWith(path.sep) ? realBase : `${realBase}${path.sep}`
-    if (!realTarget.startsWith(prefix)) return null
-    const info = await stat(realTarget)
-    if (!info.isFile() || info.size <= 0) return null
-    return realTarget
-  } catch {
-    return null
-  }
-}
-
-/** True when `filePath` is a temp file owned by an in-flight thumbnail extraction. */
-export function isActiveTempFile(filePath: string): boolean {
-  return activeTempFiles.has(filePath)
-}
-
 /** Resolve a recording source file to its real path, only if it is a non-empty .ts/.mp4 inside RECORDINGS_DIR. */
-export async function resolveSafeRecordingFilePath(filePath: string): Promise<string | null> {
-  if (!RECORDING_EXT_RE.test(filePath)) return null
-  return resolveContained(filePath)
+export function resolveSafeRecordingFilePath(filePath: string): Promise<string | null> {
+  return resolveSafeRecordingPath(filePath, { allowedExts: RECORDING_MEDIA_EXT_RE, requireNonEmpty: true })
 }
 
-/** Resolve `<recording>_thumb.jpg` to its real path, only if it exists, is non-empty and is inside RECORDINGS_DIR. */
-export async function resolveSafeThumbnailPath(recordingFilePath: string): Promise<string | null> {
-  if (!RECORDING_EXT_RE.test(recordingFilePath)) return null
-  return resolveContained(recordingFilePath.replace(RECORDING_EXT_RE, '_thumb.jpg'))
+function isTombstoned(recordingId: string): boolean {
+  const until = cancelledUntil.get(recordingId)
+  if (until === undefined) return false
+  if (until > Date.now()) return true
+  cancelledUntil.delete(recordingId)
+  return false
 }
 
-// ---------------------------------------------------------------------------
-// Concurrency: bounded priority semaphore
-// ---------------------------------------------------------------------------
-
-function makeRelease(): () => void {
-  let released = false
-  return () => {
-    if (released) return
-    released = true
-    const next = waitQueue.shift()
-    if (next) {
-      // Hand the slot over directly; runningJobs stays the same.
-      next.resolve(makeRelease())
-    } else {
-      runningJobs -= 1
-    }
-  }
-}
-
-function acquireSlot(priority: ThumbnailPriority): Promise<(() => void) | null> {
-  if (stopped) return Promise.resolve(null)
-  if (runningJobs < MAX_CONCURRENT_FFMPEG) {
-    runningJobs += 1
-    return Promise.resolve(makeRelease())
-  }
-  if (waitQueue.length >= MAX_PENDING_QUEUE) return Promise.resolve(null)
-  return new Promise((resolve) => {
-    const waiter: Waiter = { priority, resolve }
-    if (priority === 'interactive') {
-      const firstBackground = waitQueue.findIndex((w) => w.priority === 'background')
-      if (firstBackground === -1) waitQueue.push(waiter)
-      else waitQueue.splice(firstBackground, 0, waiter)
-    } else {
-      waitQueue.push(waiter)
-    }
-  })
-}
-
-function rejectAllWaiters(): void {
-  for (const waiter of waitQueue.splice(0)) waiter.resolve(null)
-}
-
-// ---------------------------------------------------------------------------
-// FFmpeg execution
-// ---------------------------------------------------------------------------
-
-interface AttemptResult {
-  exitCode: number | null
-  timedOut: boolean
-  aborted: boolean
-  stderr: string
-}
-
-async function drainStderr(stream: ReadableStream<Uint8Array> | null | undefined, ring: string[]): Promise<void> {
-  if (!stream) return
-  const decoder = new TextDecoder()
-  let partial = ''
-  const push = (line: string) => {
-    if (line.length === 0) return
-    ring.push(line)
-    if (ring.length > STDERR_RING_LINES) ring.shift()
-  }
-  const reader = stream.getReader()
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      partial += decoder.decode(value, { stream: true })
-      const lines = partial.split(/\r?\n/)
-      partial = lines.pop() ?? ''
-      for (const line of lines) push(line)
-    }
-    partial += decoder.decode()
-  } catch {
-    // stream torn down on kill
-  } finally {
-    reader.releaseLock()
-  }
-  push(partial)
-}
-
-async function runFfmpegAttempt(args: string[], timeoutMs: number, signal: AbortSignal): Promise<AttemptResult> {
-  let proc: ThumbnailProcess
-  try {
-    proc = deps.spawn(['ffmpeg', ...args])
-  } catch (err) {
-    return { exitCode: null, timedOut: false, aborted: false, stderr: String(err) }
-  }
-  activeProcs.add(proc)
-
-  const ring: string[] = []
-  // Continuous drain prevents the child blocking on a full stderr pipe.
-  const drained = drainStderr(proc.stderr, ring)
-
-  let timedOut = false
-  let aborted = false
-  let killTimer: ReturnType<typeof setTimeout> | null = null
-  const terminate = () => {
-    if (killTimer) return
-    try {
-      proc.kill('SIGTERM')
-    } catch {
-      // already exited
-    }
-    killTimer = setTimeout(() => {
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        // already exited
-      }
-    }, KILL_ESCALATION_MS)
-    killTimer.unref?.()
-  }
-  const timer = setTimeout(() => {
-    timedOut = true
-    terminate()
-  }, timeoutMs)
-  timer.unref?.()
-  const onAbort = () => {
-    aborted = true
-    terminate()
-  }
-  if (signal.aborted) onAbort()
-  else signal.addEventListener('abort', onAbort, { once: true })
-
-  let exitCode: number | null = null
-  try {
-    exitCode = await proc.exited
-    await Promise.race([drained, Bun.sleep(KILL_ESCALATION_MS)])
-  } catch {
-    exitCode = null
-  } finally {
-    clearTimeout(timer)
-    if (killTimer) clearTimeout(killTimer)
-    signal.removeEventListener('abort', onAbort)
-    activeProcs.delete(proc)
-  }
-  return { exitCode, timedOut, aborted, stderr: ring.join('\n') }
-}
-
-async function isNonEmptyJpeg(filePath: string): Promise<boolean> {
-  try {
-    if ((await stat(filePath)).size <= 0) return false
-    const fh = await open(filePath, 'r')
-    try {
-      const buf = Buffer.alloc(2)
-      const { bytesRead } = await fh.read(buf, 0, 2, 0)
-      return bytesRead === 2 && buf[0] === 0xff && buf[1] === 0xd8
-    } finally {
-      await fh.close()
-    }
-  } catch {
-    return false
-  }
+/**
+ * Abort any in-flight extraction for `recordingId` (kills FFmpeg), wait for its temp-file cleanup,
+ * and refuse new jobs for this recording briefly so a deleted recording's `_thumb.jpg` is never recreated.
+ */
+export async function cancelRecordingThumbnail(recordingId: string): Promise<void> {
+  cancelledUntil.set(recordingId, Date.now() + CANCEL_TOMBSTONE_MS)
+  jobControllers.get(recordingId)?.abort()
+  const job = inFlight.get(recordingId)
+  if (job) await job
 }
 
 // ---------------------------------------------------------------------------
@@ -302,23 +142,26 @@ async function isNonEmptyJpeg(filePath: string): Promise<boolean> {
 /**
  * Ensure a JPEG thumbnail exists for a completed recording. Concurrent calls
  * for the same recording share one job. Resolves to the real thumbnail path,
- * or null on failure / cooldown / queue overflow / shutdown. Never rejects.
+ * or null on failure / cooldown / queue overflow / cancellation / shutdown. Never rejects.
  */
 export function ensureRecordingThumbnail(
   recording: ThumbnailRecordingInput,
   opts?: EnsureThumbnailOptions
 ): Promise<string | null> {
-  if (stopped || !recording.filePath) return Promise.resolve(null)
+  if (isThumbnailQueueStopped() || !recording.filePath || isTombstoned(recording.id)) return Promise.resolve(null)
   const existing = inFlight.get(recording.id)
   if (existing) return existing
 
-  const job = extractThumbnail(recording, recording.filePath, opts)
+  const controller = new AbortController()
+  jobControllers.set(recording.id, controller)
+  const job = extractThumbnail(recording, recording.filePath, controller.signal, opts)
     .catch((err) => {
       thumbLogger.warn({ recordingId: recording.id, err }, 'thumbnail extraction crashed')
       return null
     })
     .finally(() => {
       inFlight.delete(recording.id)
+      if (jobControllers.get(recording.id) === controller) jobControllers.delete(recording.id)
     })
   inFlight.set(recording.id, job)
   return job
@@ -327,6 +170,7 @@ export function ensureRecordingThumbnail(
 async function extractThumbnail(
   recording: ThumbnailRecordingInput,
   filePath: string,
+  cancelSignal: AbortSignal,
   opts: EnsureThumbnailOptions | undefined
 ): Promise<string | null> {
   const recordingId = recording.id
@@ -344,45 +188,43 @@ async function extractThumbnail(
 
   const release = await acquireSlot(opts?.priority ?? 'interactive')
   if (!release) {
-    if (!stopped) thumbLogger.debug({ recordingId }, 'thumbnail queue full; skipping')
+    if (!isThumbnailQueueStopped()) thumbLogger.debug({ recordingId }, 'thumbnail queue full; skipping')
     return null
   }
 
+  const signal = AbortSignal.any([shutdownController.signal, cancelSignal])
   let success = false
   let lastFailure: (AttemptResult & { seekSec: number }) | null = null
-  const finalThumbPath = realSource.replace(RECORDING_EXT_RE, '_thumb.jpg')
+  const finalThumbPath = realSource.replace(RECORDING_MEDIA_EXT_RE, '_thumb.jpg')
   try {
     const durationSec = recording.durationSec
     const primarySeek = durationSec && durationSec > 3 ? Math.min(60, Math.max(1, Math.floor(durationSec / 3))) : 0
     const seeks = primarySeek > 0 ? [primarySeek, 0] : [0]
 
     for (const seekSec of seeks) {
-      if (stopped) break
+      if (isThumbnailQueueStopped() || signal.aborted) break
       const nonce = randomBytes(6).toString('hex')
-      const tmpThumbPath = realSource.replace(RECORDING_EXT_RE, `_thumb.${nonce}.tmp.jpg`)
-      activeTempFiles.add(tmpThumbPath)
+      const tmpThumbPath = realSource.replace(RECORDING_MEDIA_EXT_RE, `_thumb.${nonce}.tmp.jpg`)
+      trackTempFile(tmpThumbPath)
       try {
         const result = await runFfmpegAttempt(
+          deps.spawn,
           buildThumbnailArgs({ inputPath: realSource, outputPath: tmpThumbPath, seekSec }),
           deps.ffmpegTimeoutMs,
-          shutdownController.signal
+          signal
         )
         // Validate BEFORE rename: ffmpeg can exit 0 with zero frames when seeking past EOF.
-        if (result.exitCode === 0 && !result.timedOut && !result.aborted && (await isNonEmptyJpeg(tmpThumbPath))) {
+        const ok = result.exitCode === 0 && !result.timedOut && !result.aborted
+        if (ok && !signal.aborted && (await isNonEmptyJpeg(tmpThumbPath)) && !signal.aborted) {
           await rename(tmpThumbPath, finalThumbPath)
           success = true
           break
         }
-        lastFailure = { ...result, seekSec }
-        if (seekSec > 0) {
-          thumbLogger.debug(
-            { recordingId, seekSec, exitCode: result.exitCode, timedOut: result.timedOut },
-            'thumbnail attempt failed; retrying from start of file'
-          )
-        }
+        lastFailure = { ...result, aborted: result.aborted || signal.aborted, seekSec }
+        if (seekSec > 0) thumbLogger.debug({ recordingId, seekSec, exitCode: result.exitCode }, 'thumbnail retry at 0s')
       } finally {
         if (!success) await rm(tmpThumbPath, { force: true }).catch(() => {})
-        activeTempFiles.delete(tmpThumbPath)
+        untrackTempFile(tmpThumbPath)
       }
     }
   } finally {
@@ -390,7 +232,7 @@ async function extractThumbnail(
   }
 
   if (!success) {
-    if (lastFailure && !lastFailure.aborted && !stopped) {
+    if (lastFailure && !lastFailure.aborted && !isThumbnailQueueStopped()) {
       thumbLogger.warn(
         {
           recordingId,
@@ -412,6 +254,7 @@ async function extractThumbnail(
 
   const safeThumb = await resolveSafeThumbnailPath(realSource)
   if (!safeThumb) return null
+  if (cancelSignal.aborted) return safeThumb
   const thumbStat = await stat(safeThumb)
   const thumbUrl = canonicalThumbnailUrl(recordingId, thumbStat.mtimeMs)
 
@@ -433,7 +276,7 @@ async function extractThumbnail(
 // ---------------------------------------------------------------------------
 
 export function startThumbnailBackfill(): Promise<void> {
-  stopped = false
+  setThumbnailQueueStopped(false)
   if (shutdownController.signal.aborted) shutdownController = new AbortController()
   if (backfillPromise) return backfillPromise
   backfillPromise = runBackfill()
@@ -444,6 +287,22 @@ export function startThumbnailBackfill(): Promise<void> {
       backfillPromise = null
     })
   return backfillPromise
+}
+
+async function repairThumbnailUrl(row: BackfillRow, existingThumb: string): Promise<boolean> {
+  if (row.thumbnailUrl?.startsWith(canonicalThumbnailUrl(row.id))) return false
+  try {
+    const thumbStat = await stat(existingThumb)
+    const thumbUrl = canonicalThumbnailUrl(row.id, thumbStat.mtimeMs)
+    const updated = await deps.updateThumbnailUrl(row.id, thumbUrl)
+    if (updated > 0) {
+      deps.emit({ type: 'thumbnail-ready', recordingId: row.id, thumbnailUrl: thumbUrl })
+      return true
+    }
+  } catch (err) {
+    thumbLogger.warn({ recordingId: row.id, err }, 'failed to repair thumbnailUrl')
+  }
+  return false
 }
 
 async function runBackfill(): Promise<void> {
@@ -465,24 +324,12 @@ async function runBackfill(): Promise<void> {
   const missingSources: string[] = []
 
   for (const row of rows) {
-    if (stopped || shutdownController.signal.aborted) break
+    if (isThumbnailQueueStopped() || shutdownController.signal.aborted) break
     if (!row.filePath) continue
 
     const existingThumb = await resolveSafeThumbnailPath(row.filePath)
     if (existingThumb) {
-      if (!row.thumbnailUrl?.startsWith(canonicalThumbnailUrl(row.id))) {
-        try {
-          const thumbStat = await stat(existingThumb)
-          const thumbUrl = canonicalThumbnailUrl(row.id, thumbStat.mtimeMs)
-          const updated = await deps.updateThumbnailUrl(row.id, thumbUrl)
-          if (updated > 0) {
-            deps.emit({ type: 'thumbnail-ready', recordingId: row.id, thumbnailUrl: thumbUrl })
-            repaired += 1
-          }
-        } catch (err) {
-          thumbLogger.warn({ recordingId: row.id, err }, 'failed to repair thumbnailUrl')
-        }
-      }
+      if (await repairThumbnailUrl(row, existingThumb)) repaired += 1
       continue
     }
 
@@ -511,40 +358,21 @@ async function runBackfill(): Promise<void> {
 
 /** Block new FFmpeg spawns immediately (call before stopping active recordings). */
 export function markThumbnailServiceStopping(): void {
-  stopped = true
+  setThumbnailQueueStopped(true)
   shutdownController.abort()
-  rejectAllWaiters()
 }
 
 export async function stopThumbnailService(): Promise<void> {
   markThumbnailServiceStopping()
-  // The abort listener in runFfmpegAttempt already sends SIGTERM -> SIGKILL;
-  // signal directly too in case a process was spawned before the listener attached.
-  for (const proc of activeProcs) {
-    try {
-      proc.kill('SIGTERM')
-    } catch {
-      // already exited
-    }
-  }
-  const escalate = setTimeout(() => {
-    for (const proc of activeProcs) {
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        // already exited
-      }
-    }
-  }, KILL_ESCALATION_MS)
-  escalate.unref?.()
+  // Signal directly too in case a process was spawned before its abort listener attached.
+  const escalate = terminateAllProcesses()
 
   const pending: Promise<unknown>[] = [...inFlight.values()]
   if (backfillPromise) pending.push(backfillPromise)
   await Promise.race([Promise.allSettled(pending), Bun.sleep(SHUTDOWN_WAIT_MS)])
   clearTimeout(escalate)
 
-  await Promise.allSettled([...activeTempFiles].map((p) => rm(p, { force: true })))
-  activeTempFiles.clear()
+  await removeAllTempFiles()
 }
 
 // ---------------------------------------------------------------------------
@@ -556,18 +384,16 @@ export function _setThumbnailDepsForTests(overrides: Partial<ThumbnailDeps> | nu
 }
 
 export function _resetThumbnailServiceForTests(): void {
-  rejectAllWaiters()
-  stopped = false
+  _resetThumbnailQueueForTests()
   shutdownController = new AbortController()
-  activeProcs.clear()
-  activeTempFiles.clear()
   inFlight.clear()
+  jobControllers.clear()
+  cancelledUntil.clear()
   failedCooldown.clear()
   backfillPromise = null
-  runningJobs = 0
   deps = defaultDeps
 }
 
 export function _thumbnailServiceStateForTests(): { cooldownIds: string[]; running: number; queued: number } {
-  return { cooldownIds: [...failedCooldown.keys()], running: runningJobs, queued: waitQueue.length }
+  return { cooldownIds: [...failedCooldown.keys()], ...thumbnailQueueState() }
 }

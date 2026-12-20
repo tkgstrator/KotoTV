@@ -1,19 +1,35 @@
+import path from 'node:path'
 import { zValidator } from '@hono/zod-validator'
 import type { AuthVariables } from '@server/lib/auth-middleware'
-import { env } from '@server/lib/config'
+import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
+import { buildContentDisposition, buildFileResponse, resolveSafeRecordingPath } from '@server/lib/recording-files'
+import {
+  admitManualSchedule,
+  assertCanManage,
+  isPrivileged,
+  recordingContentType,
+  serializeRecording,
+  serializeSchedule
+} from '@server/routes/recordings-helpers'
 import {
   CreateRecordingScheduleSchema,
-  type Recording,
+  PatchRecordingSchema,
   type RecordingEvent,
   RecordingListQuerySchema,
   RecordingListResponseSchema,
-  type RecordingSchedule,
-  RecordingScheduleSchema,
   RecordingSchema
 } from '@server/schemas/recording.dto'
-import { cancelScheduleTimer, resyncScheduleTimer, stopActiveRecording } from '@server/services/recording-manager'
+import { deleteRecordingById } from '@server/services/recording-deletion'
+import { emitRecordingEvent, subscribeRecordingEvents } from '@server/services/recording-events'
+import {
+  cancelScheduleTimer,
+  resyncScheduleTimer,
+  stopActiveRecording,
+  waitForRecordingRecovery
+} from '@server/services/recording-manager'
 import { ensureRecordingThumbnail, resolveSafeThumbnailPath } from '@server/services/recording-thumbnail'
+import { runConflictResolution, withRuleMatcherLock } from '@server/services/rule-matcher'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { streamSSE } from 'hono/streaming'
@@ -24,18 +40,8 @@ const SSE_HEARTBEAT_MS = 15_000
 const THUMBNAIL_ON_DEMAND_WAIT_MS = 5_000
 const THUMBNAIL_PENDING = Symbol('thumbnail-pending')
 
-// Module-level subscriber set; streaming/recording layers call emitRecordingEvent.
-const subscribers = new Set<(event: RecordingEvent) => void>()
-
-export function emitRecordingEvent(event: RecordingEvent): void {
-  for (const fn of [...subscribers]) {
-    try {
-      fn(event)
-    } catch {
-      subscribers.delete(fn)
-    }
-  }
-}
+// Event bus lives in recording-events (circular-import free); re-exported for backward compatibility.
+export { emitRecordingEvent }
 
 const ScheduleParamSchema = z.object({
   scheduleId: z.string().uuid()
@@ -45,66 +51,13 @@ const RecordingParamSchema = z.object({
   id: z.string().uuid()
 })
 
-function serializeSchedule(row: {
-  id: string
-  channelId: string
-  programId: string
-  title: string
-  startAt: Date
-  endAt: Date
-  status: string
-  ruleId: string | null
-  encodeProfileId: string | null
-  failureReason: string | null
-  createdAt: Date
-  updatedAt: Date
-}): RecordingSchedule {
-  return RecordingScheduleSchema.parse({
-    id: row.id,
-    channelId: row.channelId,
-    programId: row.programId,
-    title: row.title,
-    startAt: row.startAt.toISOString(),
-    endAt: row.endAt.toISOString(),
-    status: row.status,
-    ruleId: row.ruleId,
-    encodeProfileId: row.encodeProfileId,
-    failureReason: row.failureReason,
-    createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString()
-  })
-}
+const routeLogger = logger.child({ module: 'recordings-route' })
 
-function serializeRecording(row: {
-  id: string
-  scheduleId: string
-  channelId: string
-  title: string
-  startedAt: Date
-  endedAt: Date | null
-  filePath: string | null
-  sizeBytes: bigint | null
-  durationSec: number | null
-  thumbnailUrl: string | null
-  status: string
-  createdAt: Date
-  updatedAt: Date
-}): Recording {
-  return {
-    id: row.id,
-    scheduleId: row.scheduleId,
-    channelId: row.channelId,
-    title: row.title,
-    startedAt: row.startedAt.toISOString(),
-    endedAt: row.endedAt ? row.endedAt.toISOString() : null,
-    filePath: row.filePath,
-    sizeBytes: row.sizeBytes !== null ? Number(row.sizeBytes) : null,
-    durationSec: row.durationSec,
-    thumbnailUrl: row.thumbnailUrl,
-    status: row.status as Recording['status'],
-    createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString()
-  }
+/** Re-run conflict resolution in the background after a tuner slot is freed. */
+function freeTunerSlot(scheduleId: string): void {
+  void runConflictResolution().catch((err) => {
+    routeLogger.warn({ scheduleId, err }, 'post-cancel conflict resolution failed')
+  })
 }
 
 const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
@@ -123,7 +76,7 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
           fn()
         }
       }
-      subscribers.add(subscriber)
+      const unsubscribe = subscribeRecordingEvents(subscriber)
 
       try {
         // Initial heartbeat confirms connection is live
@@ -165,7 +118,7 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
       } catch {
         // Client disconnected
       } finally {
-        subscribers.delete(subscriber)
+        unsubscribe()
       }
     })
   })
@@ -213,6 +166,31 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
       }
     })
   })
+  // Authenticated direct download (RFC 9110 Range / If-Range). Declared before /:id.
+  .get('/:id/file', zValidator('param', RecordingParamSchema), async (c) => {
+    const { id } = c.req.valid('param')
+    const row = await prisma.recording.findUnique({
+      where: { id },
+      select: { title: true, filePath: true, status: true }
+    })
+    if (!row) throw new HTTPException(404, { message: 'recording not found' })
+    if (row.status === 'recording') throw new HTTPException(409, { message: 'recording is still in progress' })
+    if (row.status !== 'completed' || !row.filePath)
+      throw new HTTPException(404, { message: 'recording file not found' })
+    const safePath = await resolveSafeRecordingPath(row.filePath, {
+      allowedExts: /\.(ts|mp4)$/i,
+      requireNonEmpty: true
+    })
+    if (!safePath) throw new HTTPException(404, { message: 'recording file not found' })
+    const ext = path.extname(safePath).slice(1)
+    const ifRange = c.req.header('if-range')
+    return buildFileResponse(safePath, recordingContentType(ext), c.req.header('range'), {
+      cacheControl: 'private, max-age=3600',
+      contentDisposition: buildContentDisposition(row.title, ext),
+      headOnly: c.req.method === 'HEAD',
+      ...(ifRange !== undefined ? { ifRangeHeader: ifRange } : {})
+    })
+  })
   .get('/:id', zValidator('param', RecordingParamSchema), async (c) => {
     const { id } = c.req.valid('param')
 
@@ -221,6 +199,23 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
       throw new HTTPException(404, { message: 'recording not found' })
     }
 
+    return c.json(RecordingSchema.parse(serializeRecording(row)))
+  })
+  // PATCH /api/recordings/:id — toggle the `protected` flag (owner or admin).
+  .patch('/:id', zValidator('param', RecordingParamSchema), zValidator('json', PatchRecordingSchema), async (c) => {
+    const { id } = c.req.valid('param')
+    const body = c.req.valid('json')
+    const existing = await prisma.recording.findUnique({
+      where: { id },
+      select: { schedule: { select: { createdByUserId: true } } }
+    })
+    if (!existing) throw new HTTPException(404, { message: 'recording not found' })
+    assertCanManage(c.get('auth'), existing.schedule.createdByUserId, 'recording')
+
+    const updated = await prisma.recording.updateManyAndReturn({ where: { id }, data: { protected: body.protected } })
+    const row = updated[0]
+    if (!row) throw new HTTPException(404, { message: 'recording not found' })
+    emitRecordingEvent({ type: 'recording-updated', recordingId: id })
     return c.json(RecordingSchema.parse(serializeRecording(row)))
   })
   .get('/', async (c) => {
@@ -256,98 +251,88 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
 
     const startAt = new Date(data.startAt)
     const endAt = new Date(data.endAt)
-    const nowMs = Date.now()
-    if (endAt.getTime() - nowMs < 60_000) {
+    if (endAt.getTime() - Date.now() < 60_000) {
       throw new HTTPException(400, { message: 'program has already ended or has less than 1 minute remaining' })
     }
 
-    let row: {
-      id: string
-      channelId: string
-      programId: string
-      title: string
-      startAt: Date
-      endAt: Date
-      status: string
-      ruleId: string | null
-      encodeProfileId: string | null
-      failureReason: string | null
-      createdAt: Date
-      updatedAt: Date
-    }
-    try {
-      row = await prisma.recordingSchedule.create({
-        data: {
-          channelId: data.channelId,
-          programId: data.programId,
-          title: data.title,
-          startAt,
-          endAt,
-          isManual: true,
-          createdByUserId: auth?.user.id ?? null,
-          ...(data.encodeProfileId !== undefined ? { encodeProfileId: data.encodeProfileId } : {})
-        }
+    await waitForRecordingRecovery()
+    const { row, demotedIds } = await withRuleMatcherLock(() =>
+      admitManualSchedule({
+        channelId: data.channelId,
+        programId: data.programId,
+        title: data.title,
+        startAt,
+        endAt,
+        encodeProfileId: data.encodeProfileId,
+        createdByUserId: auth?.user.id ?? null
       })
-    } catch (err) {
-      const e = err as { code?: string }
-      if (e.code === 'P2002') {
-        throw new HTTPException(409, { message: 'schedule already exists' })
-      }
-      if (e.code === 'P2003') {
-        throw new HTTPException(400, { message: 'referenced encodeProfileId does not exist' })
-      }
-      throw err
-    }
+    )
 
-    resyncScheduleTimer({
-      id: row.id,
-      channelId: row.channelId,
-      title: row.title,
-      startAt: row.startAt,
-      endAt: row.endAt,
-      encodeProfileId: row.encodeProfileId
-    })
+    for (const id of demotedIds) {
+      cancelScheduleTimer(id)
+      emitRecordingEvent({ type: 'schedule-updated', scheduleId: id, status: 'failed' })
+    }
+    resyncScheduleTimer(row)
     emitRecordingEvent({ type: 'schedule-updated', scheduleId: row.id, status: 'pending' })
 
     return c.json(serializeSchedule(row), 201)
   })
+  // DELETE /api/recordings/:scheduleId — cancels a schedule, or deletes a recording when the id is a
+  // Recording id. `?force=true` lets admins delete protected recordings. The param name and the
+  // absence of a query validator are part of the Hono RPC contract (packages/client use-recordings).
   .delete('/:scheduleId', zValidator('param', ScheduleParamSchema), async (c) => {
     const { scheduleId } = c.req.valid('param')
     const auth = c.get('auth')
+    const force = c.req.query('force') === 'true'
+    await waitForRecordingRecovery()
 
-    const existing = await prisma.recordingSchedule.findUnique({ where: { id: scheduleId } })
-    if (!existing) {
-      throw new HTTPException(404, { message: 'schedule not found' })
-    }
-
-    // RBAC: admins may cancel any schedule; members may cancel only their own schedules.
-    if (env.AUTH_MODE !== 'disabled' && auth && auth.user.role !== 'admin') {
-      if (existing.createdByUserId !== auth.user.id) {
-        throw new HTTPException(403, { message: 'cannot cancel another user or rule schedule' })
-      }
-    }
-
-    if (existing.status === 'recording') {
-      const stopped = await stopActiveRecording(scheduleId)
-      if (!stopped) {
-        await prisma.recordingSchedule.update({
-          where: { id: scheduleId },
-          data: { status: 'cancelled' }
+    const existing = await prisma.recordingSchedule.findUnique({
+      where: { id: scheduleId },
+      select: { status: true, createdByUserId: true }
+    })
+    if (existing) {
+      assertCanManage(auth, existing.createdByUserId, 'schedule')
+      if (existing.status === 'pending') {
+        // Soft-cancel (never hard-delete): a deleted rule schedule would be re-created by the matcher.
+        const updated = await prisma.recordingSchedule.updateMany({
+          where: { id: scheduleId, status: 'pending' },
+          data: { status: 'cancelled', failureReason: null }
         })
-        emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: 'cancelled' })
+        if (updated.count > 0) {
+          cancelScheduleTimer(scheduleId)
+          emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: 'cancelled' })
+          freeTunerSlot(scheduleId)
+          return c.body(null, 204)
+        }
       }
-      return new Response(null, { status: 204 })
+      const current =
+        existing.status === 'pending'
+          ? await prisma.recordingSchedule.findUnique({ where: { id: scheduleId }, select: { status: true } })
+          : existing
+      if (current?.status === 'recording') {
+        await stopActiveRecording(scheduleId, 'user_stopped')
+        freeTunerSlot(scheduleId)
+        return c.body(null, 204)
+      }
+      throw new HTTPException(409, { message: `cannot delete schedule in status '${current?.status ?? 'unknown'}'` })
     }
 
-    if (existing.status !== 'pending') {
-      throw new HTTPException(409, { message: `cannot delete schedule in status '${existing.status}'` })
-    }
+    const rec = await prisma.recording.findUnique({
+      where: { id: scheduleId },
+      select: { protected: true, status: true, schedule: { select: { createdByUserId: true } } }
+    })
+    if (!rec) throw new HTTPException(404, { message: 'schedule not found' })
+    assertCanManage(auth, rec.schedule.createdByUserId, 'recording')
+    if (rec.status === 'recording') throw new HTTPException(409, { message: 'recording is still in progress' })
+    const allowProtected = force && isPrivileged(auth)
+    if (rec.protected && !allowProtected) throw new HTTPException(409, { message: 'recording is protected' })
 
-    await prisma.recordingSchedule.delete({ where: { id: scheduleId } })
-    cancelScheduleTimer(scheduleId)
-    emitRecordingEvent({ type: 'schedule-updated', scheduleId, status: 'cancelled' })
-
-    return new Response(null, { status: 204 })
+    const result = await deleteRecordingById(scheduleId, { force: allowProtected })
+    if (result === 'deleted') return c.body(null, 204)
+    if (result === 'not_found') throw new HTTPException(404, { message: 'recording not found' })
+    throw new HTTPException(409, {
+      message: result === 'protected' ? 'recording is protected' : 'recording is still in progress'
+    })
   })
 
 export default recordingsRoute

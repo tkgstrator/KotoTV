@@ -174,6 +174,9 @@ model RecordingSchedule {
   encodeProfileId String?        @map("encode_profile_id")
   createdByUserId String?        @map("created_by_user_id")
   failureReason   String?        @map("failure_reason")
+  marginStartSec  Int            @default(0) @map("margin_start_sec")
+  marginEndSec    Int            @default(0) @map("margin_end_sec")
+  customTime      Boolean        @default(false) @map("custom_time")
   createdAt       DateTime       @default(now()) @map("created_at")
   updatedAt       DateTime       @updatedAt @map("updated_at")
 
@@ -204,6 +207,13 @@ model Recording {
   durationSec  Int?            @map("duration_sec")
   thumbnailUrl String?         @map("thumbnail_url")
   status       RecordingStatus
+  /// User-set flag exempting the recording from retention/deletion.
+  protected    Boolean         @default(false)
+  /// True when the recording was salvaged/interrupted (status stays 'completed').
+  isPartial    Boolean         @default(false) @map("is_partial")
+  warningReason String?        @map("warning_reason")
+  /// Internal only: in-progress `.tmp.ts` path. Never exposed via the API.
+  tempFilePath String?         @map("temp_file_path")
   createdAt    DateTime        @default(now()) @map("created_at")
   updatedAt    DateTime        @updatedAt @map("updated_at")
 

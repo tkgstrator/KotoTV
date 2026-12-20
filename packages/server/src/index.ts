@@ -9,6 +9,11 @@ import { startRecordingManager, stopRecordingManager } from '@server/services/re
 import { stopRuleMatcherScheduler } from '@server/services/rule-matcher'
 import { streamManager } from '@server/services/stream-manager'
 
+// Safety net: log stray rejections loudly instead of letting them vanish (or crash) silently.
+process.on('unhandledRejection', (reason) => {
+  logger.error({ err: reason }, 'unhandled promise rejection')
+})
+
 if (env.AUTH_MODE === 'disabled') {
   logger.warn('AUTH_MODE=disabled: all API endpoints are unauthenticated')
 }
@@ -22,6 +27,15 @@ for (const [label, dir] of [
   } catch (err) {
     logger.error({ err, [label]: dir }, `failed to create ${label}`)
   }
+}
+
+// Crash recovery & single-instance lock must succeed before orphan HLS cleanup, HTTP, EPG sync or polling.
+try {
+  await startRecordingManager()
+} catch (err) {
+  logger.error({ err }, 'recording manager failed to start; aborting startup')
+  await prisma.$disconnect().catch(() => {})
+  process.exit(1)
 }
 
 await streamManager.cleanOrphanSessions().catch((err) => {
@@ -47,11 +61,8 @@ ensureDefaultEncodeProfile().catch((err) => {
   logger.warn({ err }, 'failed to ensure default encode profile')
 })
 
-// Start EPG sync (initial run + 15-min scheduler); non-blocking
+// Start EPG sync (initial run + 15-min scheduler) only after recording recovery; non-blocking
 startEpgSyncScheduler()
-
-// Start recording manager (loads pending schedules + 30s poll); non-blocking
-startRecordingManager()
 
 let shuttingDown = false
 
