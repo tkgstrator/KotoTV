@@ -60,7 +60,9 @@ enum RuleEncodeTiming {
 enum HwAccelType {
   cpu
   nvenc
+  qsv
   vaapi
+  amf
 }
 
 enum RateControl {
@@ -400,4 +402,12 @@ model QuickConnectRequest {
   @@index([status, expiresAt])
   @@index([userId])
   @@map("quick_connect_requests")
+}
+
+model ServerSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("server_settings")
 }

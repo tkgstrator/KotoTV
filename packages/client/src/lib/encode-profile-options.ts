@@ -9,11 +9,65 @@ import type {
 } from '@/types/encode-profile'
 import type { EncodeCodec, EncodeQuality, EncodeTiming } from '@/types/recording-rule'
 
-export const CODEC_VALUES: EncodeCodec[] = ['avc', 'hevc']
+export const CODEC_VALUES: readonly EncodeCodec[] = ['avc', 'hevc']
 export const QUALITY_LABELS: Record<EncodeQuality, string> = { high: '高', medium: '中', low: '低' }
 export const TIMING_LABELS: Record<EncodeTiming, string> = { immediate: '録画直後', idle: 'アイドル時' }
-export const HW_LABELS: Record<HwAccelType, string> = { cpu: 'なし', nvenc: 'NVEnc', vaapi: 'VAAPI' }
+
+export interface HwAccelOption {
+  value: HwAccelType
+  /** Full descriptive label (profile dialog, hover tooltips). */
+  label: string
+  /** Compact label (inline summaries, profile rows, benchmark table). */
+  shortLabel: string
+}
+
+export const HW_ACCEL_OPTIONS: readonly HwAccelOption[] = [
+  { value: 'cpu', label: 'CPU', shortLabel: 'CPU' },
+  { value: 'nvenc', label: 'NVIDIA NVENC', shortLabel: 'NVENC' },
+  { value: 'qsv', label: 'Intel QSV', shortLabel: 'Intel QSV' },
+  { value: 'vaapi', label: 'VA-API', shortLabel: 'VA-API' },
+  { value: 'amf', label: 'AMD AMF', shortLabel: 'AMD AMF' }
+]
+
+export const HW_LABELS: Record<HwAccelType, string> = {
+  cpu: 'CPU',
+  nvenc: 'NVENC',
+  qsv: 'Intel QSV',
+  vaapi: 'VA-API',
+  amf: 'AMD AMF'
+}
+
+export const HW_FULL_LABELS: Record<HwAccelType, string> = Object.fromEntries(
+  HW_ACCEL_OPTIONS.map((o) => [o.value, o.label])
+) as Record<HwAccelType, string>
+
+// Codecs the hardware encoder cannot produce (no vp9_amf / vp9_nvenc in FFmpeg).
+const UNSUPPORTED_CODECS: Readonly<Partial<Record<HwAccelType, readonly EncodeCodec[]>>> = {
+  amf: ['vp9'],
+  nvenc: ['vp9']
+}
+
+export function isCodecSupportedForHwAccel(codec: EncodeCodec, hwAccel: HwAccelType): boolean {
+  return !(UNSUPPORTED_CODECS[hwAccel]?.includes(codec) ?? false)
+}
 export const RATE_LABELS: Record<RateControl, string> = { cbr: 'CBR', vbr: 'VBR', cqp: 'CQP' }
+
+/** Intel QSV has no true CQP: the server maps `cqp` to ICQ (global_quality), so surface it as ICQ. */
+export function rateControlLabel(hwAccel: HwAccelType, rateControl: RateControl): string {
+  return hwAccel === 'qsv' && rateControl === 'cqp' ? 'ICQ' : RATE_LABELS[rateControl]
+}
+
+/** Server benchmarks only AVC / HEVC; other codecs (e.g. legacy VP9 profiles) always fail. */
+export function isBenchmarkSupportedForCodec(codec: EncodeCodec): boolean {
+  return codec === 'avc' || codec === 'hevc'
+}
+
+export const BENCHMARK_UNSUPPORTED_TITLE = 'VP9 プロファイルはベンチマーク非対応です'
+
+export const HW_NOTES: Partial<Record<HwAccelType, string>> = {
+  amf: 'AMD AMF は AVC / HEVC に対応（VP9 非対応）',
+  qsv: 'Intel QSV は Linux (/dev/dri) または Windows で利用可能。CQP モードは Intel QSV の ICQ として動作します'
+}
 export const RESOLUTION_LABELS: Record<Resolution, string> = { hd1080: '1080p', hd720: '720p', sd480: '480p' }
 
 // Picking a simple-mode preset writes these concrete values into the advanced
@@ -64,6 +118,22 @@ export const EMPTY_DRAFT: ProfileDraft = {
   deleteOriginal: false
 }
 
+/** Switching to a backend that cannot encode the current codec falls back to AVC. */
+export function withHwAccel(
+  draft: ProfileDraft,
+  hwAccel: HwAccelType
+): { draft: ProfileDraft; codecAutoSwitched: boolean } {
+  if (!isCodecSupportedForHwAccel(draft.codec, hwAccel)) {
+    return { draft: { ...draft, hwAccel, codec: 'avc' }, codecAutoSwitched: true }
+  }
+  return { draft: { ...draft, hwAccel }, codecAutoSwitched: false }
+}
+
+/** Keeps 'vp9' visible when editing a legacy VP9 profile while defaulting new profiles to AVC/HEVC. */
+export function visibleCodecsForDraft(codec: EncodeCodec): readonly EncodeCodec[] {
+  return codec === 'vp9' ? ['avc', 'hevc', 'vp9'] : CODEC_VALUES
+}
+
 export function toDraft(profile: EncodeProfile): ProfileDraft {
   return {
     name: profile.name,
@@ -106,7 +176,7 @@ export function profileSummary(p: EncodeProfile): string {
     p.mode === 'simple'
       ? QUALITY_LABELS[p.quality]
       : p.rateControl === 'cqp'
-        ? `CQP ${p.qpValue}`
+        ? `${rateControlLabel(p.hwAccel, 'cqp')} ${p.qpValue}`
         : `${RATE_LABELS[p.rateControl]} ${p.bitrateKbps}kbps`
   return [p.codec.toUpperCase(), rate, TIMING_LABELS[p.timing], HW_LABELS[p.hwAccel]].join(' · ')
 }

@@ -261,6 +261,115 @@ describe('POST /api/encode-profiles/benchmark', () => {
   })
 })
 
+describe('Intel QSV / AMD AMF encoder combinations', () => {
+  const created: string[] = []
+  afterEach(async () => {
+    await cleanup()
+    await cleanupProfiles(created.splice(0))
+  })
+
+  async function postProfile(hwAccel: string, codec: string) {
+    return app.request('/api/encode-profiles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: `hw-${hwAccel}-${codec}`, hwAccel, codec })
+    })
+  }
+
+  async function patchProfile(id: string, body: Record<string, string>) {
+    return app.request(`/api/encode-profiles/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+  }
+
+  const accepted = [
+    ['qsv', 'avc'],
+    ['qsv', 'hevc'],
+    ['qsv', 'vp9'],
+    ['amf', 'avc'],
+    ['amf', 'hevc']
+  ] as const
+  for (const [hwAccel, codec] of accepted) {
+    test(`POST accepts hwAccel=${hwAccel} codec=${codec}`, async () => {
+      const res = await postProfile(hwAccel, codec)
+      expect(res.status).toBe(201)
+      const body = await res.json()
+      created.push(body.id)
+      expect(body.hwAccel).toBe(hwAccel)
+      expect(body.codec).toBe(codec)
+    })
+  }
+
+  test('POST rejects amf + vp9 with 400', async () => {
+    const res = await postProfile('amf', 'vp9')
+    expect(res.status).toBe(400)
+  })
+
+  test('PATCH rejects amf + vp9 in the body with 400', async () => {
+    const profile = await seedProfile('hw-patch-body')
+    created.push(profile.id)
+    expect((await patchProfile(profile.id, { hwAccel: 'amf', codec: 'vp9' })).status).toBe(400)
+  })
+
+  test('PATCH rejects a partial update merging into amf + vp9 (both directions)', async () => {
+    const vp9 = await prisma.encodeProfile.create({ data: { name: 'hw-cpu-vp9', codec: 'vp9', hwAccel: 'cpu' } })
+    const amf = await prisma.encodeProfile.create({ data: { name: 'hw-amf-avc', codec: 'avc', hwAccel: 'amf' } })
+    created.push(vp9.id, amf.id)
+    expect((await patchProfile(vp9.id, { hwAccel: 'amf' })).status).toBe(400)
+    expect((await patchProfile(amf.id, { codec: 'vp9' })).status).toBe(400)
+    expect((await prisma.encodeProfile.findUniqueOrThrow({ where: { id: vp9.id } })).hwAccel).toBe('cpu')
+    expect((await prisma.encodeProfile.findUniqueOrThrow({ where: { id: amf.id } })).codec).toBe('avc')
+    // A compatible partial update still succeeds.
+    expect((await patchProfile(amf.id, { codec: 'hevc' })).status).toBe(200)
+  })
+
+  test('concurrent partial PATCHes (hwAccel=amf vs codec=vp9) never persist amf + vp9', async () => {
+    for (let i = 0; i < 10; i++) {
+      const profile = await prisma.encodeProfile.create({
+        data: { name: `hw-race-${i}`, codec: 'avc', hwAccel: 'cpu' }
+      })
+      created.push(profile.id)
+      const [hw, codec] = await Promise.all([
+        patchProfile(profile.id, { hwAccel: 'amf' }),
+        patchProfile(profile.id, { codec: 'vp9' })
+      ])
+      const statuses = [hw.status, codec.status]
+      expect(statuses).toContain(400)
+      expect(statuses.every((s) => s === 200 || s === 400)).toBe(true)
+      const stored = await prisma.encodeProfile.findUniqueOrThrow({ where: { id: profile.id } })
+      expect(stored.hwAccel === 'amf' && stored.codec === 'vp9').toBe(false)
+    }
+  })
+
+  test('DB CHECK constraint rejects amf + vp9 even when written directly', async () => {
+    const profile = await prisma.encodeProfile.create({ data: { name: 'hw-db-chk', codec: 'avc', hwAccel: 'amf' } })
+    created.push(profile.id)
+    await expect(prisma.encodeProfile.update({ where: { id: profile.id }, data: { codec: 'vp9' } })).rejects.toThrow(
+      /encode_profiles_hw_accel_codec_chk/
+    )
+  })
+
+  for (const hwAccel of ['qsv', 'amf'] as const) {
+    test(`POST /benchmark succeeds and persists hwAccel=${hwAccel}`, async () => {
+      const restore = withSpawnStub(() => fakeProc([progressLine(45.3)], 0))
+      try {
+        const res = await app.request('/api/encode-profiles/benchmark', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ codec: 'avc', hwAccel, mode: 'advanced', rateControl: 'vbr', bitrateKbps: 4000 })
+        })
+        expect(res.status).toBe(200)
+        expect((await res.json()).ok).toBe(true)
+        expect((await prisma.benchmarkLog.findFirstOrThrow()).hwAccel).toBe(hwAccel)
+      } finally {
+        restore()
+      }
+    })
+  }
+})
+
 // ---------------------------------------------------------------------------
 // GET /api/encode-profiles/benchmark/history
 // ---------------------------------------------------------------------------

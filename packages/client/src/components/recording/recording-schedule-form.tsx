@@ -136,11 +136,14 @@ export function RecordingScheduleForm({ open, onOpenChange }: RecordingScheduleF
   const channels = channelsData?.channels ?? []
   const { data: encodeProfilesData } = useEncodeProfiles()
   const encodeProfiles = encodeProfilesData?.profiles ?? []
-  const now = useMemo(() => new Date(), [])
-  const startAtBound = now.toISOString()
-  const endAtBound = useMemo(() => addDays(now, 7).toISOString(), [now])
+  // Re-anchored every time the dialog opens so a long-lived page never queries a stale EPG window.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `open` is the intentional refresh trigger
+  const { startAtBound, endAtBound } = useMemo(() => {
+    const now = new Date()
+    return { startAtBound: now.toISOString(), endAtBound: addDays(now, 7).toISOString() }
+  }, [open])
 
-  const { data: programsData } = usePrograms({ startAt: startAtBound, endAt: endAtBound })
+  const { data: programsData } = usePrograms({ startAt: startAtBound, endAt: endAtBound, enabled: open })
   const allPrograms: Program[] = programsData?.programs ?? []
 
   function set(patch: Partial<FormState>) {
@@ -172,7 +175,13 @@ export function RecordingScheduleForm({ open, onOpenChange }: RecordingScheduleF
       setErrors(errs)
       return
     }
-    await mutateAsync(result.data)
+    try {
+      await mutateAsync(result.data)
+    } catch (err) {
+      // The mutation's onError already toasts; keep the dialog open and show the reason inline.
+      setErrors({ _form: err instanceof Error ? err.message : '予約に失敗しました' })
+      return
+    }
     setFields(EMPTY)
     setSearchQuery('')
     setErrors({})

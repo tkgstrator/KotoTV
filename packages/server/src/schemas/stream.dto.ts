@@ -47,7 +47,7 @@ export const StreamInfoSchema = z.object({
   resolution: z.string().regex(/^\d+x\d+$/),
   bitrate: z.number().int().nonnegative(),
   fps: z.number().nonnegative(),
-  hwAccel: z.enum(['none', 'nvenc', 'qsv', 'vaapi']),
+  hwAccel: z.enum(['none', 'nvenc', 'qsv', 'vaapi', 'amf']),
   viewerCount: z.number().int().nonnegative(),
   droppedFrames: z.number().int().nonnegative(),
   /** Client-side buffer in seconds. Server always returns 0; hls.js overlays the real value. */

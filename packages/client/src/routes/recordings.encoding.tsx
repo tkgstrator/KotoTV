@@ -3,6 +3,8 @@ import { format } from 'date-fns'
 import { ja } from 'date-fns/locale'
 import { TriangleAlert, X } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { RetryEncodeButton } from '@/components/recording/encode-retry-dialog'
+import { EncodeTriggerDialog } from '@/components/recording/encode-trigger-dialog'
 import { formatBytes } from '@/components/recording/recording-list-items'
 import { RecordingsReserveAction } from '@/components/recording/recordings-reserve-action'
 import { SegmentedFilter } from '@/components/shared/segmented-filter'
@@ -106,14 +108,14 @@ function CancelJobButton({ job }: { job: EncodeJob }) {
   )
 }
 
-function EncodeRow({ job }: { job: EncodeJob }) {
+function EncodeRow({ job, onPickProfile }: { job: EncodeJob; onPickProfile: (job: EncodeJob) => void }) {
   const meta = STATUS_META[job.status]
   const active = isActiveEncodeStatus(job.status)
   const percent = Math.round(Math.min(100, Math.max(0, job.progress)))
   const size = sizeDelta(job)
 
   return (
-    <div className='flex items-center gap-3 border-b border-border px-4 py-3 last:border-b-0'>
+    <div className='flex items-center gap-3 border-b border-border/70 px-4 py-3 transition-colors hover:bg-muted/40'>
       <div className='flex min-w-0 flex-1 flex-col gap-1'>
         <div className='flex items-center gap-2'>
           <StatusChip variant={meta.variant} dot={job.status === 'running'} size='sm' className='shrink-0'>
@@ -128,7 +130,7 @@ function EncodeRow({ job }: { job: EncodeJob }) {
           </Link>
         </div>
 
-        <p className='truncate text-footnote text-muted-foreground'>
+        <p className='truncate text-footnote tabular-nums text-muted-foreground'>
           {job.profileName ?? '既定プロファイル'} · {TIMING_LABELS[job.timing]}
           {size && ` · ${size}`}
           {job.deleteOriginal && <span className='text-amber-600 dark:text-amber-400'> · 元ファイル削除</span>}
@@ -165,6 +167,9 @@ function EncodeRow({ job }: { job: EncodeJob }) {
       </div>
 
       {active && <CancelJobButton job={job} />}
+      {(job.status === 'failed' || job.status === 'cancelled') && (
+        <RetryEncodeButton job={job} onPickProfile={onPickProfile} />
+      )}
     </div>
   )
 }
@@ -172,6 +177,7 @@ function EncodeRow({ job }: { job: EncodeJob }) {
 function EncodePage() {
   const [formOpen, setFormOpen] = useState(false)
   const [filter, setFilter] = useState<JobFilter>('active')
+  const [pickTarget, setPickTarget] = useState<EncodeJob | null>(null)
   const { jobs, isPending, isError } = useEncodeQueue()
 
   // Live progress: `encode-job-updated` SSE events patch the job cache in place.
@@ -204,7 +210,7 @@ function EncodePage() {
   ]
 
   const header = (
-    <PageHeader ariaLabel='エンコードヘッダー'>
+    <PageHeader ariaLabel='エンコードヘッダー' className='border-b border-border'>
       <div className='flex h-full w-[480px] max-w-full self-stretch'>
         <SegmentedFilter ariaLabel='エンコード状態' tabs={tabs} value={filter} onChange={setFilter} />
       </div>
@@ -249,14 +255,20 @@ function EncodePage() {
             <p className='text-footnote text-muted-foreground'>{EMPTY_MESSAGES[filter]}</p>
           </div>
         ) : (
-          <div className='mt-2'>
+          <div className='mx-auto w-full max-w-[1360px] border-t border-border/70'>
             {visibleJobs.map((j) => (
-              <EncodeRow key={j.id} job={j} />
+              <EncodeRow key={j.id} job={j} onPickProfile={setPickTarget} />
             ))}
           </div>
         )}
       </div>
 
+      <EncodeTriggerDialog
+        recording={
+          pickTarget ? { id: pickTarget.recordingId, title: pickTarget.recordingTitle ?? pickTarget.recordingId } : null
+        }
+        onOpenChange={(open) => !open && setPickTarget(null)}
+      />
       <RecordingsReserveAction open={formOpen} onOpenChange={setFormOpen} />
     </>
   )

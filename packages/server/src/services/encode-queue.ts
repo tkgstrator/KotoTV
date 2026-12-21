@@ -22,6 +22,7 @@ import { type AbortReason, type RunningEntry, runEncodeJob } from '@server/servi
 import { emitRecordingEvent } from '@server/services/recording-events'
 import { getLeaderGeneration, isLeaderLockHeld, registerLeaderStopHook } from '@server/services/recording-lock'
 import { activeRecordingCount } from '@server/services/recording-manager'
+import { ensureServerSettingsLoaded, getEncodeConcurrency } from '@server/services/server-settings'
 import { streamHooks } from '@server/services/stream-hooks'
 
 const queueLogger = logger.child({ module: 'encode-queue' })
@@ -113,7 +114,17 @@ function startEntry(job: { id: string; recordingId: string; timing: 'immediate' 
   })
 }
 
-/** Claim + start one pending job. Returns false when nothing (eligible) is pending. */
+/** Room for the claim whose slot is already counted in `reservedSlots`; the limit is live. */
+const hasClaimCapacity = () => runningJobs.size + reservedSlots <= getEncodeConcurrency()
+
+/** Hand a claimed row back to `pending`, only while still `running` so an explicit cancel wins. */
+const requeueClaimed = (id: string) =>
+  prisma.encodeJob.updateMany({
+    where: { id, status: 'running' },
+    data: { status: 'pending', progress: 0, startedAt: null }
+  })
+
+/** Claim + start one pending job. Returns false when nothing (eligible) is pending or room is gone. */
 async function claimNext(gen: number): Promise<boolean> {
   const allowIdle = isServerIdle()
   const busyRecordings = [...runningJobs.values()].map((e) => e.recordingId)
@@ -132,6 +143,8 @@ async function claimNext(gen: number): Promise<boolean> {
     if (stopped || getLeaderGeneration() !== gen || !isLeaderLockHeld()) return false
     if (isRecordingEncodeTombstoned(job.recordingId)) continue
     if (job.timing === 'idle' && !isServerIdle()) continue
+    // The limit may have been lowered while an earlier await was pending: stop draining.
+    if (!hasClaimCapacity()) return false
     const res = await prisma.encodeJob.updateMany({
       where: { id: job.id, status: 'pending' },
       data: { status: 'running', startedAt: new Date(), progress: 0, errorReason: null }
@@ -151,13 +164,15 @@ async function claimNext(gen: number): Promise<boolean> {
     // The server may have turned busy during the awaited claim (its activity notification saw no
     // running entry to preempt): hand an idle job straight back instead of starting it.
     if (job.timing === 'idle' && !isServerIdle()) {
-      await prisma.encodeJob.updateMany({
-        where: { id: job.id, status: 'running' },
-        data: { status: 'pending', progress: 0, startedAt: null }
-      })
+      await requeueClaimed(job.id)
       continue
     }
-    // No await between the idle re-check and registration: later activity changes see the entry.
+    // setEncodeConcurrency() may have lowered the limit during the awaited claim: give it back.
+    if (!hasClaimCapacity()) {
+      await requeueClaimed(job.id)
+      return false
+    }
+    // No await between the re-checks and registration: later activity / limit changes see the entry.
     startEntry(job, gen)
     return true
   }
@@ -165,7 +180,13 @@ async function claimNext(gen: number): Promise<boolean> {
 }
 
 async function drainOnce(): Promise<void> {
-  while (!stopped && isLeaderLockHeld() && runningJobs.size + reservedSlots < env.ENCODE_CONCURRENCY) {
+  if (stopped || !isLeaderLockHeld()) return
+  await ensureServerSettingsLoaded().catch((err) => {
+    queueLogger.warn({ err }, 'failed to load server settings; using env fallback')
+  })
+  // The limit is re-read every iteration: lowering it never aborts running jobs, it only stops
+  // new claims until enough of them finish; raising it fills the new slots on the next drain.
+  while (!stopped && isLeaderLockHeld() && runningJobs.size + reservedSlots < getEncodeConcurrency()) {
     // Reserve synchronously BEFORE the first await so concurrent callers see the slot as taken.
     reservedSlots += 1
     const gen = getLeaderGeneration()
@@ -198,6 +219,16 @@ export function kickDrain(): Promise<void> {
     }
   })()
   return drainPromise
+}
+
+/** Kick a drain without awaiting it (e.g. after the concurrency limit was raised). */
+export function triggerEncodeDrain(): void {
+  if (!stopped) void kickDrain()
+}
+
+/** Number of encode jobs currently running in this process. */
+export function activeEncodeJobCount(): number {
+  return runningJobs.size
 }
 
 function onActivityChanged(): void {

@@ -1,5 +1,6 @@
 import { zValidator } from '@hono/zod-validator'
 import { type AuthVariables, requireAdminIfEnforced } from '@server/lib/auth-middleware'
+import { toFfmpegHwAccel } from '@server/lib/ffmpeg-video'
 import { prisma } from '@server/lib/prisma'
 import {
   type BenchmarkHistoryResponse,
@@ -10,8 +11,12 @@ import {
   CreateEncodeProfileSchema,
   type EncodeProfile,
   EncodeProfileSchema,
+  type HwAccelType,
+  isSupportedEncoderCombo,
+  UNSUPPORTED_ENCODER_COMBO_MESSAGE,
   UpdateEncodeProfileSchema
 } from '@server/schemas/encode-profile.dto'
+import type { RuleEncodeCodec } from '@server/schemas/recording-rule.dto'
 import { benchmarkProfile, isBenchmarkBusy } from '@server/services/encode-benchmark'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
@@ -97,6 +102,26 @@ function serializeBenchmarkLog(row: {
   })
 }
 
+/** Postgres CHECK violation (23514) of `encode_profiles_hw_accel_codec_chk`, surfaced via Prisma/pg. */
+const HW_ACCEL_CODEC_CHECK = 'encode_profiles_hw_accel_codec_chk'
+
+function isEncoderComboViolation(err: unknown): boolean {
+  for (let cur: unknown = err, depth = 0; cur && depth < 5; depth++) {
+    if (typeof cur !== 'object') break
+    const e = cur as { code?: unknown; message?: unknown; meta?: unknown; cause?: unknown }
+    if (typeof e.message === 'string' && e.message.includes(HW_ACCEL_CODEC_CHECK)) return true
+    if (e.code === '23514' && JSON.stringify(e.meta ?? {}).includes(HW_ACCEL_CODEC_CHECK)) return true
+    cur = e.cause ?? e.meta
+  }
+  return false
+}
+
+/** Defence in depth: the DB constraint is the final arbiter if the row-locked check is ever bypassed. */
+function mapEncoderComboViolation(err: unknown): never {
+  if (isEncoderComboViolation(err)) throw new HTTPException(400, { message: UNSUPPORTED_ENCODER_COMBO_MESSAGE })
+  throw err
+}
+
 const encodeProfilesRoute = new Hono<{ Variables: AuthVariables }>()
   .get('/', async (c) => {
     const rows = await prisma.encodeProfile.findMany({ orderBy: [{ isDefault: 'desc' }, { name: 'asc' }] })
@@ -138,10 +163,9 @@ const encodeProfilesRoute = new Hono<{ Variables: AuthVariables }>()
     if (isBenchmarkBusy()) {
       throw new HTTPException(409, { message: 'benchmark_busy' })
     }
-    const ffmpegHwAccel = body.hwAccel === 'cpu' ? 'none' : body.hwAccel
     try {
       const result = await benchmarkProfile({
-        hwAccel: ffmpegHwAccel,
+        hwAccel: toFfmpegHwAccel(body.hwAccel),
         codec: body.codec,
         rateControl: body.rateControl,
         bitrateKbps: body.bitrateKbps,
@@ -187,32 +211,45 @@ const encodeProfilesRoute = new Hono<{ Variables: AuthVariables }>()
     const { id } = c.req.valid('param')
     const body = c.req.valid('json')
 
-    const existing = await prisma.encodeProfile.findUnique({ where: { id } })
-    if (!existing) throw new HTTPException(404, { message: 'encode profile not found' })
-
-    const row = await prisma.$transaction(async (tx) => {
-      if (body.isDefault) {
-        await tx.encodeProfile.updateMany({ where: { id: { not: id }, isDefault: true }, data: { isDefault: false } })
-      }
-      return tx.encodeProfile.update({
-        where: { id },
-        data: {
-          ...(body.name !== undefined ? { name: body.name } : {}),
-          ...(body.mode !== undefined ? { mode: body.mode } : {}),
-          ...(body.codec !== undefined ? { codec: body.codec } : {}),
-          ...(body.quality !== undefined ? { quality: body.quality } : {}),
-          ...(body.timing !== undefined ? { timing: body.timing } : {}),
-          ...(body.hwAccel !== undefined ? { hwAccel: body.hwAccel } : {}),
-          ...(body.rateControl !== undefined ? { rateControl: body.rateControl } : {}),
-          ...(body.bitrateKbps !== undefined ? { bitrateKbps: body.bitrateKbps } : {}),
-          ...(body.qpValue !== undefined ? { qpValue: body.qpValue } : {}),
-          ...(body.isDefault !== undefined ? { isDefault: body.isDefault } : {}),
-          ...(body.keepOriginalResolution !== undefined ? { keepOriginalResolution: body.keepOriginalResolution } : {}),
-          ...(body.resolution !== undefined ? { resolution: body.resolution } : {}),
-          ...(body.deleteOriginal !== undefined ? { deleteOriginal: body.deleteOriginal } : {})
+    const row = await prisma
+      .$transaction(async (tx) => {
+        // Row lock serialises concurrent partial PATCHes so the merged (hwAccel, codec) check below
+        // always sees the latest committed values (e.g. `{hwAccel:'amf'}` racing `{codec:'vp9'}`).
+        const [existing] = await tx.$queryRaw<Array<{ hwAccel: string; codec: string }>>`
+          SELECT hw_accel::text AS "hwAccel", codec::text AS "codec"
+          FROM encode_profiles WHERE id = ${id} FOR UPDATE`
+        if (!existing) throw new HTTPException(404, { message: 'encode profile not found' })
+        // Validate the merged result so a partial PATCH cannot produce an unsupported combination.
+        const nextHwAccel = body.hwAccel ?? (existing.hwAccel as HwAccelType)
+        const nextCodec = body.codec ?? (existing.codec as RuleEncodeCodec)
+        if (!isSupportedEncoderCombo(nextHwAccel, nextCodec)) {
+          throw new HTTPException(400, { message: UNSUPPORTED_ENCODER_COMBO_MESSAGE })
         }
+        if (body.isDefault) {
+          await tx.encodeProfile.updateMany({ where: { id: { not: id }, isDefault: true }, data: { isDefault: false } })
+        }
+        return tx.encodeProfile.update({
+          where: { id },
+          data: {
+            ...(body.name !== undefined ? { name: body.name } : {}),
+            ...(body.mode !== undefined ? { mode: body.mode } : {}),
+            ...(body.codec !== undefined ? { codec: body.codec } : {}),
+            ...(body.quality !== undefined ? { quality: body.quality } : {}),
+            ...(body.timing !== undefined ? { timing: body.timing } : {}),
+            ...(body.hwAccel !== undefined ? { hwAccel: body.hwAccel } : {}),
+            ...(body.rateControl !== undefined ? { rateControl: body.rateControl } : {}),
+            ...(body.bitrateKbps !== undefined ? { bitrateKbps: body.bitrateKbps } : {}),
+            ...(body.qpValue !== undefined ? { qpValue: body.qpValue } : {}),
+            ...(body.isDefault !== undefined ? { isDefault: body.isDefault } : {}),
+            ...(body.keepOriginalResolution !== undefined
+              ? { keepOriginalResolution: body.keepOriginalResolution }
+              : {}),
+            ...(body.resolution !== undefined ? { resolution: body.resolution } : {}),
+            ...(body.deleteOriginal !== undefined ? { deleteOriginal: body.deleteOriginal } : {})
+          }
+        })
       })
-    })
+      .catch(mapEncoderComboViolation)
     return c.json(serialize(row))
   })
 

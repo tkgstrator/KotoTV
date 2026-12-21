@@ -3,6 +3,7 @@ import path from 'node:path'
 import { zValidator } from '@hono/zod-validator'
 import { type AuthVariables, requireAdminIfEnforced } from '@server/lib/auth-middleware'
 import { env } from '@server/lib/config'
+import type { HwAccel } from '@server/lib/ffmpeg-video'
 import { getLogTail } from '@server/lib/log-buffer'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
@@ -17,7 +18,10 @@ import { Hono } from 'hono'
 const HEALTH_CACHE_TTL_MS = 5_000
 let cachedHealth: { value: HealthResponse; expiresAt: number } | null = null
 let inflightHealth: Promise<HealthResponse> | null = null
-let cachedFfmpeg: HealthResponse['ffmpeg'] | null = null
+const FFMPEG_PROBE_TIMEOUT_MS = 5_000
+/** Failed/partial probes are retried after a short TTL; full successes are cached for the process lifetime. */
+const FFMPEG_FAILURE_CACHE_TTL_MS = 30_000
+let cachedFfmpeg: { value: HealthResponse['ffmpeg']; expiresAt: number } | null = null
 
 async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response> {
   const controller = new AbortController()
@@ -69,26 +73,118 @@ async function checkPostgres(): Promise<HealthResponse['postgres']> {
   }
 }
 
-async function checkFfmpeg(): Promise<HealthResponse['ffmpeg']> {
-  if (cachedFfmpeg) return cachedFfmpeg
-  try {
-    const proc = Bun.spawn(['ffmpeg', '-version'], { stdout: 'pipe', stderr: 'pipe' })
-    const [raw, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
-    if (exitCode !== 0) {
-      logger.error({ module: 'ffmpeg', exitCode }, 'ffmpeg -version exited non-zero')
-      return { status: 'err', detail: `ffmpeg exited with code ${exitCode}` }
-    }
-    const firstLine = raw.split('\n')[0] ?? ''
-    const match = firstLine.match(/ffmpeg version (\S+)/)
-    const version = match?.[1] ?? firstLine.trim()
-    const detail = version ? `ffmpeg ${version}` : 'ffmpeg installed (version unknown)'
-    cachedFfmpeg = { status: 'ok', detail }
-    return cachedFfmpeg
-  } catch (err) {
-    const detail = 'ffmpeg not found in PATH'
-    logger.error({ module: 'ffmpeg', err }, detail)
-    return { status: 'err', detail }
+const KNOWN_HW_ENCODERS: readonly string[] = [
+  'h264_nvenc',
+  'hevc_nvenc',
+  'h264_qsv',
+  'hevc_qsv',
+  'vp9_qsv',
+  'h264_vaapi',
+  'hevc_vaapi',
+  'h264_amf',
+  'hevc_amf'
+]
+
+const REQUIRED_AVC_ENCODER: Record<Exclude<HwAccel, 'none'>, string> = {
+  nvenc: 'h264_nvenc',
+  qsv: 'h264_qsv',
+  vaapi: 'h264_vaapi',
+  amf: 'h264_amf'
+}
+
+/** Known hardware video encoders listed in `ffmpeg -hide_banner -encoders` output. */
+export function parseAvailableHwEncoders(stdout: string): string[] {
+  const found = new Set<string>()
+  for (const line of stdout.split('\n')) {
+    const name = /^\s*V\S+\s+(\S+)/.exec(line)?.[1]
+    if (name && KNOWN_HW_ENCODERS.includes(name)) found.add(name)
   }
+  return [...found]
+}
+
+type ProbeResult = { ok: true; stdout: string } | { ok: false; reason: string }
+
+/** Runs an ffmpeg subcommand with a hard timeout; the subprocess is killed and drained on expiry. */
+export async function runFfmpegProbe(args: string[], timeoutMs = FFMPEG_PROBE_TIMEOUT_MS): Promise<ProbeResult> {
+  let proc: ReturnType<typeof Bun.spawn>
+  try {
+    proc = Bun.spawn(['ffmpeg', ...args], { stdout: 'pipe', stderr: 'ignore' })
+  } catch {
+    return { ok: false, reason: 'not_found' }
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), timeoutMs)
+  })
+  const completed = Promise.all([new Response(proc.stdout as ReadableStream).text(), proc.exited])
+  try {
+    const outcome = await Promise.race([completed, timedOut])
+    if (outcome === 'timeout') {
+      proc.kill('SIGKILL')
+      // Drain in the background so the killed process' pipe and exit status are released.
+      void completed.catch(() => {})
+      return { ok: false, reason: `timed out after ${timeoutMs}ms` }
+    }
+    const [stdout, exitCode] = outcome
+    return exitCode === 0 ? { ok: true, stdout } : { ok: false, reason: `exited with code ${exitCode}` }
+  } catch {
+    try {
+      proc.kill('SIGKILL')
+    } catch {
+      // already exited
+    }
+    return { ok: false, reason: 'probe failed' }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** `null` = enumeration failed (timeout / non-zero exit); `[]` = succeeded with no known HW encoders. */
+async function listHwEncoders(): Promise<string[] | null> {
+  const probe = await runFfmpegProbe(['-hide_banner', '-encoders'])
+  if (!probe.ok) {
+    logger.warn({ module: 'ffmpeg', reason: probe.reason }, 'ffmpeg -encoders probe failed')
+    return null
+  }
+  return parseAvailableHwEncoders(probe.stdout)
+}
+
+async function probeFfmpeg(): Promise<{ value: HealthResponse['ffmpeg']; cacheable: boolean }> {
+  const [versionProbe, availableEncoders] = await Promise.all([runFfmpegProbe(['-version']), listHwEncoders()])
+  if (!versionProbe.ok) {
+    const detail = versionProbe.reason === 'not_found' ? 'ffmpeg not found in PATH' : `ffmpeg ${versionProbe.reason}`
+    logger.error({ module: 'ffmpeg', reason: versionProbe.reason }, detail)
+    return { value: { status: 'err', detail }, cacheable: false }
+  }
+  const firstLine = versionProbe.stdout.split('\n')[0] ?? ''
+  const version = firstLine.match(/ffmpeg version (\S+)/)?.[1] ?? firstLine.trim()
+  const detail = version ? `ffmpeg ${version}` : 'ffmpeg installed (version unknown)'
+  const hwAccelType = env.HW_ACCEL_TYPE
+  if (availableEncoders === null) {
+    // Enumeration failed: report that rather than falsely claiming the HW encoder is missing.
+    const value = { status: 'warn' as const, detail: `${detail} (HW encoder probe failed)`, hwAccelType }
+    return { value, cacheable: false }
+  }
+  const required = hwAccelType === 'none' ? null : REQUIRED_AVC_ENCODER[hwAccelType]
+  if (required && !availableEncoders.includes(required)) {
+    logger.warn({ module: 'ffmpeg', hwAccelType, required }, 'configured hardware encoder not available')
+    const value = {
+      status: 'warn' as const,
+      detail: `${detail} (HW: ${hwAccelType} — ${required} not available)`,
+      hwAccelType,
+      availableEncoders
+    }
+    return { value, cacheable: true }
+  }
+  return { value: { status: 'ok', detail, hwAccelType, availableEncoders }, cacheable: true }
+}
+
+async function checkFfmpeg(): Promise<HealthResponse['ffmpeg']> {
+  const now = Date.now()
+  if (cachedFfmpeg && cachedFfmpeg.expiresAt > now) return cachedFfmpeg.value
+  const { value, cacheable } = await probeFfmpeg()
+  cachedFfmpeg = { value, expiresAt: cacheable ? Number.POSITIVE_INFINITY : Date.now() + FFMPEG_FAILURE_CACHE_TTL_MS }
+  return value
 }
 
 interface MirakcTuner {

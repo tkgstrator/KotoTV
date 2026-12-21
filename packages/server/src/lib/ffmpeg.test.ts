@@ -62,6 +62,12 @@ describe('codec × hwAccel matrix: AVC', () => {
     expect(flagValue(args, '-c:v')).toBe('h264_vaapi')
     expect(contains(args, 'hvc1')).toBe(false)
   })
+
+  test('amf → h264_amf', () => {
+    const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'amf', codec: 'avc' })
+    expect(flagValue(args, '-c:v')).toBe('h264_amf')
+    expect(contains(args, 'hvc1')).toBe(false)
+  })
 })
 
 describe('codec × hwAccel matrix: HEVC (-tag:v hvc1 required)', () => {
@@ -86,6 +92,12 @@ describe('codec × hwAccel matrix: HEVC (-tag:v hvc1 required)', () => {
   test('vaapi → hevc_vaapi + hvc1', () => {
     const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'vaapi', codec: 'hevc' })
     expect(flagValue(args, '-c:v')).toBe('hevc_vaapi')
+    expect(flagValue(args, '-tag:v')).toBe('hvc1')
+  })
+
+  test('amf → hevc_amf + hvc1', () => {
+    const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'amf', codec: 'hevc' })
+    expect(flagValue(args, '-c:v')).toBe('hevc_amf')
     expect(flagValue(args, '-tag:v')).toBe('hvc1')
   })
 })
@@ -216,12 +228,39 @@ describe('hwAccel: qsv (avc)', () => {
     expect(flagValue(args, '-c:v')).toBe('h264_qsv')
   })
 
-  test('includes -hwaccel qsv', () => {
-    expect(flagValue(args, '-hwaccel')).toBe('qsv')
+  test('initializes a QSV device before -i (software decode, no -hwaccel)', () => {
+    expect(flagValue(args, '-init_hw_device')).toStartWith('qsv=hw')
+    expect(flagValue(args, '-filter_hw_device')).toBe('hw')
+    expect(args.indexOf('-init_hw_device')).toBeLessThan(args.indexOf('-i'))
+    expect(contains(args, '-hwaccel')).toBe(false)
   })
 
-  test('includes -preset veryfast', () => {
-    expect(flagValue(args, '-preset')).toBe('veryfast')
+  test('includes -preset medium', () => {
+    expect(flagValue(args, '-preset')).toBe('medium')
+  })
+
+  test('scales in software before hwupload and never emits -s', () => {
+    expect(flagValue(args, '-vf')).toBe(
+      'yadif=0:-1:0,scale=1280:720:flags=bicubic,format=nv12,hwupload=extra_hw_frames=64'
+    )
+    expect(contains(args, '-s')).toBe(false)
+  })
+})
+
+describe('hwAccel: amf (avc)', () => {
+  const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'amf', codec: 'avc' })
+
+  test('uses h264_amf with -quality balanced and nv12 input', () => {
+    expect(flagValue(args, '-c:v')).toBe('h264_amf')
+    expect(flagValue(args, '-quality')).toBe('balanced')
+    expect(flagValue(args, '-pix_fmt')).toBe('nv12')
+  })
+
+  test('needs no device init and keeps -s', () => {
+    expect(contains(args, '-hwaccel')).toBe(false)
+    expect(contains(args, '-init_hw_device')).toBe(false)
+    expect(flagValue(args, '-s')).toBe('1280x720')
+    expect(flagValue(args, '-vf')).toBe('yadif=0:-1:0')
   })
 })
 
@@ -253,7 +292,7 @@ describe('hwAccel: vaapi (avc)', () => {
 // ---------------------------------------------------------------------------
 
 describe('HLS flags invariant', () => {
-  for (const hwAccel of ['none', 'nvenc', 'qsv', 'vaapi'] as const) {
+  for (const hwAccel of ['none', 'nvenc', 'qsv', 'vaapi', 'amf'] as const) {
     for (const codec of ['avc', 'hevc'] as const) {
       test(`delete_segments+independent_segments+temp_file present for hwAccel=${hwAccel} codec=${codec}`, () => {
         const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel, codec })
@@ -414,7 +453,7 @@ describe('argument ordering', () => {
 // ---------------------------------------------------------------------------
 
 describe('scale filter: keepOriginalResolution true (default)', () => {
-  for (const hwAccel of ['none', 'nvenc', 'qsv'] as const) {
+  for (const hwAccel of ['none', 'nvenc', 'amf'] as const) {
     test(`hwAccel=${hwAccel} with keepOriginalResolution:true emits no scale_* filter and retains -s`, () => {
       const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel, keepOriginalResolution: true, quality: 'mid' })
       expect(
@@ -426,6 +465,14 @@ describe('scale filter: keepOriginalResolution true (default)', () => {
       expect(flagValue(args, '-s')).toBe('1280x720')
     })
   }
+
+  test('hwAccel=qsv scales in software before hwupload inside -vf instead of -s', () => {
+    const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'qsv', keepOriginalResolution: true, quality: 'mid' })
+    expect(contains(args, '-s')).toBe(false)
+    expect(flagValue(args, '-vf')).toBe(
+      'yadif=0:-1:0,scale=1280:720:flags=bicubic,format=nv12,hwupload=extra_hw_frames=64'
+    )
+  })
 
   test('hwAccel=vaapi scales via scale_vaapi inside -vf instead of -s', () => {
     const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'vaapi', keepOriginalResolution: true, quality: 'mid' })
@@ -467,14 +514,22 @@ describe('scale filter: keepOriginalResolution false — scale filter per hwAcce
     expect(args.filter((a) => a === '-vf').length).toBe(1)
   })
 
-  test('hwAccel=qsv, resolution=hd720 → -vf yadif=0:-1:0,scale_qsv=w=1280:h=720', () => {
+  test('hwAccel=qsv, resolution=hd720 → software scale then format=nv12,hwupload', () => {
     const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'qsv', keepOriginalResolution: false, resolution: 'hd720' })
-    expect(flagValue(args, '-vf')).toBe('yadif=0:-1:0,scale_qsv=w=1280:h=720')
+    expect(flagValue(args, '-vf')).toBe(
+      'yadif=0:-1:0,scale=1280:720:flags=bicubic,format=nv12,hwupload=extra_hw_frames=64'
+    )
+    expect(contains(args, '-s')).toBe(false)
+  })
+
+  test('hwAccel=amf, resolution=hd720 → -vf yadif=0:-1:0,scale=1280:720:flags=bicubic', () => {
+    const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'amf', keepOriginalResolution: false, resolution: 'hd720' })
+    expect(flagValue(args, '-vf')).toBe('yadif=0:-1:0,scale=1280:720:flags=bicubic')
     expect(contains(args, '-s')).toBe(false)
   })
 
   test('ordering invariant: -vf appears before -c:v for all hwAccels', () => {
-    for (const hwAccel of ['none', 'nvenc', 'qsv', 'vaapi'] as const) {
+    for (const hwAccel of ['none', 'nvenc', 'qsv', 'vaapi', 'amf'] as const) {
       const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel, keepOriginalResolution: false, resolution: 'hd720' })
       const vfIdx = args.indexOf('-vf')
       const cvIdx = args.indexOf('-c:v')
@@ -520,6 +575,15 @@ describe('rate-control: vbr (default)', () => {
     expect(flagValue(args, '-bufsize')).toBe('8000k')
     expect(contains(args, '-minrate:v')).toBe(false)
   })
+
+  test('amf, bitrateKbps=4000 → -rc vbr_peak + same vbr shape', () => {
+    const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'amf', rateControl: 'vbr', videoBitrate: 4000 })
+    expect(flagValue(args, '-rc')).toBe('vbr_peak')
+    expect(flagValue(args, '-b:v')).toBe('4000k')
+    expect(flagValue(args, '-maxrate:v')).toBe('6000k')
+    expect(flagValue(args, '-bufsize')).toBe('8000k')
+    expect(contains(args, '-minrate:v')).toBe(false)
+  })
 })
 
 describe('rate-control: cbr', () => {
@@ -554,6 +618,15 @@ describe('rate-control: cbr', () => {
     expect(flagValue(args, '-maxrate:v')).toBe('4000k')
     expect(flagValue(args, '-bufsize')).toBe('8000k')
   })
+
+  test('amf, bitrateKbps=4000 → -rc cbr without -minrate:v', () => {
+    const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'amf', rateControl: 'cbr', videoBitrate: 4000 })
+    expect(flagValue(args, '-rc')).toBe('cbr')
+    expect(flagValue(args, '-b:v')).toBe('4000k')
+    expect(flagValue(args, '-maxrate:v')).toBe('4000k')
+    expect(flagValue(args, '-bufsize')).toBe('8000k')
+    expect(contains(args, '-minrate:v')).toBe(false)
+  })
 })
 
 describe('rate-control: cqp — encoder-specific quantizer flag, no -b:v', () => {
@@ -582,6 +655,15 @@ describe('rate-control: cqp — encoder-specific quantizer flag, no -b:v', () =>
     const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'vaapi', rateControl: 'cqp', qpValue: 22 })
     expect(contains(args, '-qp')).toBe(true)
     expect(flagValue(args, '-qp')).toBe('22')
+    expect(contains(args, '-b:v')).toBe(false)
+  })
+
+  test('hwAccel=amf, qpValue=22 → -rc cqp -qp_i/-qp_p/-qp_b 22 (avc); no -b:v', () => {
+    const args = buildFfmpegArgs({ ...BASE_OPTS, hwAccel: 'amf', rateControl: 'cqp', qpValue: 22 })
+    expect(flagValue(args, '-rc')).toBe('cqp')
+    expect(flagValue(args, '-qp_i')).toBe('22')
+    expect(flagValue(args, '-qp_p')).toBe('22')
+    expect(flagValue(args, '-qp_b')).toBe('22')
     expect(contains(args, '-b:v')).toBe(false)
   })
 })
@@ -695,6 +777,27 @@ describe('buildBenchmarkArgs: parity with buildFfmpegArgs for rate-control + cod
       videoBitrate: 4000
     })
     expect(rateControlTail(benchArgs)).toEqual(rateControlTail(recArgs))
+  })
+
+  test('amf/cbr: same codec flags in both paths', () => {
+    const opts = { ...fixedOpts, hwAccel: 'amf' as const, rateControl: 'cbr' as const }
+    const benchArgs = buildBenchmarkArgs({ ...opts, keepOriginalResolution: true, resolution: 'hd720' })
+    const recArgs = buildFfmpegArgs({
+      ...opts,
+      quality: 'mid',
+      outputDir: '/tmp',
+      keepOriginalResolution: true,
+      videoBitrate: 4000
+    })
+    expect(rateControlTail(benchArgs)).toEqual(rateControlTail(recArgs))
+    expect(contains(benchArgs, '-vf')).toBe(false)
+  })
+
+  test('qsv: benchmark uploads the 1080p lavfi frames without software scaling', () => {
+    const args = buildBenchmarkArgs({ ...fixedOpts, hwAccel: 'qsv', keepOriginalResolution: true, resolution: 'hd720' })
+    expect(flagValue(args, '-vf')).toBe('format=nv12,hwupload=extra_hw_frames=64')
+    expect(flagValue(args, '-c:v')).toBe('h264_qsv')
+    expect(args.indexOf('-init_hw_device')).toBeLessThan(args.indexOf('-i'))
   })
 
   test('benchmark never emits -hwaccel after -i and places -vaapi_device before -i', () => {

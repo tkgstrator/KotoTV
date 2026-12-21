@@ -1,60 +1,29 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useTheme as useNextTheme } from 'next-themes'
+import { useCallback } from 'react'
 
 export type ThemeChoice = 'light' | 'dark' | 'system'
 export type ResolvedTheme = 'light' | 'dark'
 
-const STORAGE_KEY = 'kototv-theme'
+/**
+ * Single storage key shared with `<ThemeProvider storageKey>` in `main.tsx`.
+ * Kept identical to the previous hand-rolled hook so saved preferences survive.
+ */
+export const THEME_STORAGE_KEY = 'kototv-theme'
 
-function readStorage(): ThemeChoice {
-  try {
-    const v = localStorage.getItem(STORAGE_KEY)
-    if (v === 'light' || v === 'dark' || v === 'system') return v
-  } catch {
-    // SSR / private browsing
-  }
-  return 'system'
+export function toThemeChoice(v: string | undefined): ThemeChoice {
+  return v === 'light' || v === 'dark' || v === 'system' ? v : 'system'
 }
 
-function resolveTheme(theme: ThemeChoice): ResolvedTheme {
-  if (theme !== 'system') return theme
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-}
-
-function applyTheme(resolved: ResolvedTheme) {
-  document.documentElement.classList.toggle('dark', resolved === 'dark')
-}
-
+/**
+ * Thin typed wrapper over `next-themes` so every control (TopBar toggle,
+ * Settings > 表示) reads and writes the same provider state and storage key.
+ */
 export function useTheme() {
-  const [theme, setThemeState] = useState<ThemeChoice>(readStorage)
-  const [resolved, setResolved] = useState<ResolvedTheme>(() => resolveTheme(readStorage()))
-
-  useEffect(() => {
-    const r = resolveTheme(theme)
-    setResolved(r)
-    applyTheme(r)
-  }, [theme])
-
-  useEffect(() => {
-    if (theme !== 'system') return
-
-    const mq = window.matchMedia('(prefers-color-scheme: dark)')
-    function handleChange() {
-      const r = resolveTheme('system')
-      setResolved(r)
-      applyTheme(r)
-    }
-    mq.addEventListener('change', handleChange)
-    return () => mq.removeEventListener('change', handleChange)
-  }, [theme])
-
-  const setTheme = useCallback((next: ThemeChoice) => {
-    try {
-      localStorage.setItem(STORAGE_KEY, next)
-    } catch {
-      // private browsing
-    }
-    setThemeState(next)
-  }, [])
-
-  return { theme, resolved, setTheme }
+  const { theme, resolvedTheme, setTheme: setNextTheme } = useNextTheme()
+  const setTheme = useCallback((next: ThemeChoice) => setNextTheme(next), [setNextTheme])
+  return {
+    theme: toThemeChoice(theme),
+    resolved: (resolvedTheme === 'dark' ? 'dark' : 'light') as ResolvedTheme,
+    setTheme
+  }
 }

@@ -22,11 +22,15 @@ import { _setEncodeRunnerDepsForTests } from '@server/services/encode-runner'
 import { deleteRecordingById } from '@server/services/recording-deletion'
 import { subscribeRecordingEvents } from '@server/services/recording-events'
 import { _setAdvisoryLockBypassForTests, acquireRecordingManagerLock } from '@server/services/recording-lock'
+import { _resetServerSettingsForTests, ENCODE_CONCURRENCY_KEY } from '@server/services/server-settings'
 import { registerStreamHooks } from '@server/services/stream-hooks'
 
 const PREFIX = '__test_encq__'
 const originalDir = env.RECORDINGS_DIR
 const originalConcurrency = env.ENCODE_CONCURRENCY
+// These tests drive the limit via env.ENCODE_CONCURRENCY: hide any persisted override for the run.
+let savedSetting: { value: string } | null = null
+const clearSetting = () => prisma.serverSetting.deleteMany({ where: { key: ENCODE_CONCURRENCY_KEY } })
 let dir = ''
 let profileId = ''
 let events: RecordingEvent[] = []
@@ -60,7 +64,11 @@ function installFakes() {
       onLine('out_time_us=900000000')
       if (processGate) {
         const g = processGate
-        await Promise.race([g.promise, new Promise((r) => signal.addEventListener('abort', r, { once: true }))])
+        // An abort that landed during writeFile() would never fire a listener added afterwards.
+        const aborted = new Promise((r) =>
+          signal.aborted ? r(null) : signal.addEventListener('abort', r, { once: true })
+        )
+        await Promise.race([g.promise, aborted])
       }
       return signal.aborted ? { exitCode: null, stderrTail: 'killed' } : { exitCode: 0, stderrTail: '' }
     }
@@ -129,6 +137,9 @@ describe('encode queue', () => {
     env.RECORDINGS_DIR = dir
     _setAdvisoryLockBypassForTests(true)
     await acquireRecordingManagerLock()
+    savedSetting = await prisma.serverSetting.findUnique({ where: { key: ENCODE_CONCURRENCY_KEY } })
+    await clearSetting()
+    _resetServerSettingsForTests()
     await cleanup()
     const p = await prisma.encodeProfile.upsert({
       where: { name: `${PREFIX}profile` },
@@ -143,6 +154,7 @@ describe('encode queue', () => {
     events = []
     unsubscribe = subscribeRecordingEvents((e) => events.push(e))
     env.ENCODE_CONCURRENCY = 1
+    _resetServerSettingsForTests()
   })
 
   afterEach(async () => {
@@ -159,6 +171,11 @@ describe('encode queue', () => {
     await prisma.encodeProfile.deleteMany({ where: { name: { startsWith: PREFIX } } })
     env.RECORDINGS_DIR = originalDir
     env.ENCODE_CONCURRENCY = originalConcurrency
+    await clearSetting()
+    if (savedSetting) {
+      await prisma.serverSetting.create({ data: { key: ENCODE_CONCURRENCY_KEY, value: savedSetting.value } })
+    }
+    _resetServerSettingsForTests()
     await rm(dir, { recursive: true, force: true })
   })
 

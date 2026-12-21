@@ -273,6 +273,21 @@ describe('persistence: successful run inserts a BenchmarkLog row with ok=true', 
   })
 })
 
+describe('persistence: qsv and amf persist as their own DB enum values', () => {
+  for (const hwAccel of ['qsv', 'amf'] as const) {
+    test(`hwAccel=${hwAccel} → row.hwAccel === '${hwAccel}' (no longer downgraded to cpu)`, async () => {
+      const restore = withSpawnStub(() => fakeProc([progressLine(45.3)], 0))
+      try {
+        await benchmarkProfile({ ...BENCH_OPTS, hwAccel })
+        const row = await prisma.benchmarkLog.findFirstOrThrow()
+        expect(row.hwAccel).toBe(hwAccel)
+      } finally {
+        restore()
+      }
+    })
+  }
+})
+
 describe('persistence: failed run (exit 1) inserts row with ok=false and reason set', () => {
   test('failure is persisted — not skipped', async () => {
     const restore = withSpawnStub(() => fakeProc(['error: codec not found'], 1))

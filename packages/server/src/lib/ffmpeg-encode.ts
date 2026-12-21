@@ -7,9 +7,11 @@ import path from 'node:path'
 import {
   buildHwPreInput,
   buildVideoFlags,
+  type DbHwAccel,
   type HwAccel,
   RESOLUTION_DIMENSIONS,
-  type Resolution
+  type Resolution,
+  toFfmpegHwAccel
 } from '@server/lib/ffmpeg-video'
 import type { FfprobeJson } from '@server/lib/ffprobe'
 import { RECORDING_MEDIA_EXT_RE } from '@server/lib/recording-files'
@@ -17,7 +19,7 @@ import { RECORDING_MEDIA_EXT_RE } from '@server/lib/recording-files'
 export type EncodeCodec = 'avc' | 'hevc' | 'vp9'
 export type EncodeQualityLevel = 'high' | 'medium' | 'low'
 export type EncodeRateControl = 'cbr' | 'vbr' | 'cqp'
-export type DbHwAccel = 'cpu' | 'nvenc' | 'vaapi'
+export { type DbHwAccel, fromFfmpegHwAccel, toFfmpegHwAccel } from '@server/lib/ffmpeg-video'
 
 /**
  * Keyframe interval (frames). Deliberately no `buildGopFlags` here: it forces `-r 30`, which would
@@ -52,11 +54,6 @@ export type EncodeJobArgsOptions = {
   inputPath: string
   outputPath: string
   profile: EncodeProfileLike
-}
-
-/** DB `cpu` maps to FFmpeg's software path (`none`). */
-export function toFfmpegHwAccel(hwAccel: DbHwAccel): HwAccel {
-  return hwAccel === 'cpu' ? 'none' : hwAccel
 }
 
 /** Effective rate control for a profile (simple mode resolves through the quality preset). */
@@ -105,8 +102,12 @@ function buildVp9Flags(profile: EncodeProfileLike): string[] {
  */
 export function buildEncodeJobArgs(opts: EncodeJobArgsOptions): string[] {
   const { inputPath, outputPath, profile } = opts
-  // VP9 is always software-encoded: no hardware decoder/device setup.
-  const hwAccel: HwAccel = profile.codec === 'vp9' ? 'none' : toFfmpegHwAccel(profile.hwAccel)
+  if (profile.codec === 'vp9' && profile.hwAccel === 'amf') {
+    throw new Error('unsupported_encoder: amf does not support vp9')
+  }
+  // VP9 is software-encoded (libvpx-vp9) except on QSV, which has a native vp9_qsv encoder.
+  const softwareVp9 = profile.codec === 'vp9' && profile.hwAccel !== 'qsv'
+  const hwAccel: HwAccel = softwareVp9 ? 'none' : toFfmpegHwAccel(profile.hwAccel)
   const input = [
     '-hide_banner',
     '-loglevel',
@@ -121,11 +122,11 @@ export function buildEncodeJobArgs(opts: EncodeJobArgsOptions): string[] {
   const mapping = ['-map', '0:v:0', '-map', '0:a?']
 
   let video: string[]
-  if (profile.codec === 'vp9') {
+  if (softwareVp9) {
     video = buildVp9Flags(profile)
   } else {
     const { rateControl, bitrateKbps, qpValue } = resolveRateControl(profile)
-    // `null` keeps the true source resolution on every backend (VAAPI omits scale_vaapi entirely).
+    // `null` keeps the true source resolution on every backend (VAAPI/QSV skip their scale stage).
     const targetDims = profile.keepOriginalResolution ? null : RESOLUTION_DIMENSIONS[profile.resolution]
     video = buildVideoFlags({
       hwAccel,

@@ -2,15 +2,9 @@ import type { Recording, RecordingSchedule } from '@server/schemas/recording.dto
 import { Link } from '@tanstack/react-router'
 import { format, intervalToDuration } from 'date-fns'
 import { ja } from 'date-fns/locale'
-import { FileCog, Play, Trash2 } from 'lucide-react'
-import { useState } from 'react'
-import {
-  isWatched,
-  QualityNote,
-  WatchedBadge,
-  WatchProgressBar,
-  watchRatio
-} from '@/components/recording/recording-badges'
+import { Download, FileCog, ShieldCheck, Trash2 } from 'lucide-react'
+import type * as React from 'react'
+import { QualityNote } from '@/components/recording/recording-badges'
 import { StatusChip } from '@/components/shared/status-chip'
 import {
   AlertDialog,
@@ -24,7 +18,8 @@ import {
   AlertDialogTrigger
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
-import { useDeleteRecording } from '@/hooks/use-recordings'
+import { useCanManageServer } from '@/hooks/use-auth'
+import { useDeleteRecording, useDeleteRecordingFile } from '@/hooks/use-recordings'
 
 export function formatDuration(sec: number): string {
   const dur = intervalToDuration({ start: 0, end: sec * 1000 })
@@ -41,31 +36,40 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)}GB`
 }
 
-function DeleteScheduleButton({ scheduleId }: { scheduleId: string }) {
+const ROW_CLS = 'flex items-center gap-3 border-b border-border/70 px-4 py-3 transition-colors hover:bg-muted/40'
+const ACTION_CLS = 'h-7 gap-1 px-2 text-caption font-semibold'
+const DESTRUCTIVE_CLS = 'text-destructive hover:bg-destructive/10 hover:text-destructive'
+
+/** Confirmation dialog for cancelling a pending schedule or stopping an active recording. */
+function ConfirmScheduleAction({
+  scheduleId,
+  label,
+  title,
+  description
+}: {
+  scheduleId: string
+  label: string
+  title: string
+  description: string
+}) {
   const { mutate, isPending } = useDeleteRecording()
   return (
     <AlertDialog>
       <AlertDialogTrigger asChild>
-        <Button
-          variant='ghost'
-          size='sm'
-          className='h-7 gap-1 px-2 text-caption font-bold text-destructive hover:bg-destructive/10 hover:text-destructive'
-          disabled={isPending}
-          aria-label='予約キャンセル'
-        >
+        <Button variant='ghost' size='sm' className={`${ACTION_CLS} ${DESTRUCTIVE_CLS}`} disabled={isPending}>
           <Trash2 className='size-3' />
-          取消
+          {label}
         </Button>
       </AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>予約を削除しますか？</AlertDialogTitle>
-          <AlertDialogDescription>この操作は元に戻せません。</AlertDialogDescription>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel className='text-footnote'>キャンセル</AlertDialogCancel>
+          <AlertDialogCancel className='text-footnote'>戻る</AlertDialogCancel>
           <AlertDialogAction variant='destructive' className='text-footnote' onClick={() => mutate(scheduleId)}>
-            削除
+            {label}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -73,29 +77,81 @@ function DeleteScheduleButton({ scheduleId }: { scheduleId: string }) {
   )
 }
 
-interface ScheduleRowProps {
-  schedule: RecordingSchedule & { ruleId?: string | null; failureReason?: string | null }
-  ruleNameMap: Map<string, string>
+/**
+ * Confirm-and-delete dialog for a stored recording (`DELETE /api/recordings/:id`).
+ * Protected recordings can only be removed by admins via `?force=true`.
+ */
+export function DeleteRecordingDialog({
+  rec,
+  children,
+  onDeleted
+}: {
+  rec: Pick<Recording, 'id' | 'title' | 'protected'>
+  /** Trigger element (rendered via `asChild`). */
+  children: React.ReactNode
+  onDeleted?: () => void
+}) {
+  const canForce = useCanManageServer()
+  const { mutate, isPending } = useDeleteRecordingFile()
+  const blocked = rec.protected && !canForce
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger asChild>{children}</AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>
+            {rec.protected ? '保護された録画を削除しますか？' : '録画を削除しますか？'}
+          </AlertDialogTitle>
+          <AlertDialogDescription>
+            「{rec.title}」の録画ファイルを削除します。この操作は元に戻せません。
+            {rec.protected &&
+              (blocked
+                ? ' この録画は保護されているため、保護を解除するまで削除できません。'
+                : ' 管理者権限で保護を無視して強制削除します。')}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel className='text-footnote'>キャンセル</AlertDialogCancel>
+          <AlertDialogAction
+            variant='destructive'
+            className='text-footnote'
+            disabled={blocked || isPending}
+            onClick={() => mutate({ id: rec.id, force: rec.protected }, { onSuccess: () => onDeleted?.() })}
+          >
+            {rec.protected ? '強制削除' : '削除'}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
 }
 
-export function ScheduleRow({ schedule, ruleNameMap }: ScheduleRowProps) {
+function durationMinutesLabel(startAt: string, endAt: string): string {
+  const min = Math.max(0, Math.round((new Date(endAt).getTime() - new Date(startAt).getTime()) / 60_000))
+  const h = Math.floor(min / 60)
+  const m = min % 60
+  return h > 0 ? `${h}h${m > 0 ? `${m}m` : ''}` : `${m}m`
+}
+
+interface ScheduleRowProps {
+  schedule: RecordingSchedule
+  ruleNameMap: Map<string, string>
+  /** Friendly channel name; falls back to the raw channel id. */
+  channelName?: string | undefined
+}
+
+export function ScheduleRow({ schedule, ruleNameMap, channelName }: ScheduleRowProps) {
   const startLabel = format(new Date(schedule.startAt), 'yyyy-MM-dd HH:mm', { locale: ja })
   const endLabel = format(new Date(schedule.endAt), 'HH:mm', { locale: ja })
-  const durationMs = new Date(schedule.endAt).getTime() - new Date(schedule.startAt).getTime()
-  const durationMin = Math.round(durationMs / 60_000)
-  const h = Math.floor(durationMin / 60)
-  const m = durationMin % 60
-  const durationLabel = h > 0 ? `${h}h${m > 0 ? `${m}m` : ''}` : `${m}m`
-  const ruleId = (schedule as { ruleId?: string | null }).ruleId
+  const { ruleId, failureReason } = schedule
   const ruleName = ruleId ? ruleNameMap.get(ruleId) : null
   const isFailed = schedule.status === 'failed'
 
   return (
-    <div className='flex items-stretch border-b border-border bg-card transition-colors hover:bg-muted/50'>
-      <div className={`w-[3px] shrink-0 ${isFailed ? 'bg-destructive/50' : 'bg-amber-500'}`} />
-      <div className='flex min-w-0 flex-1 flex-col gap-1 px-3 py-2.5'>
+    <div className={ROW_CLS}>
+      <div className='flex min-w-0 flex-1 flex-col gap-1'>
         <span className='truncate text-subheadline font-semibold text-foreground'>{schedule.title}</span>
-        <div className='flex flex-wrap items-center gap-2'>
+        <div className='flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted-foreground'>
           {isFailed ? (
             <StatusChip variant='err' size='sm'>
               失敗
@@ -109,11 +165,11 @@ export function ScheduleRow({ schedule, ruleNameMap }: ScheduleRowProps) {
               予約
             </StatusChip>
           )}
-          <span className='text-caption text-muted-foreground'>{schedule.channelId}</span>
-          <span className='text-caption text-muted-foreground'>
+          <span>{channelName ?? schedule.channelId}</span>
+          <span className='tabular-nums'>
             {startLabel}〜{endLabel}
           </span>
-          <span className='text-caption text-muted-foreground'>{durationLabel}</span>
+          <span className='tabular-nums'>{durationMinutesLabel(schedule.startAt, schedule.endAt)}</span>
           {ruleId && ruleName ? (
             <Link to='/recordings/rules/$id' params={{ id: ruleId }}>
               <StatusChip variant='info' size='sm' className='cursor-pointer hover:opacity-80'>
@@ -129,42 +185,63 @@ export function ScheduleRow({ schedule, ruleNameMap }: ScheduleRowProps) {
               手動
             </StatusChip>
           )}
-          {isFailed && (schedule as { failureReason?: string | null }).failureReason && (
-            <span className='text-caption2 text-destructive'>
-              {(schedule as { failureReason?: string | null }).failureReason}
-            </span>
-          )}
         </div>
+        {isFailed && failureReason && <span className='text-caption text-destructive'>{failureReason}</span>}
       </div>
       {!isFailed && (
-        <div className='flex shrink-0 items-center gap-1 px-2'>
-          <DeleteScheduleButton scheduleId={schedule.id} />
-        </div>
+        <ConfirmScheduleAction
+          scheduleId={schedule.id}
+          label='取消'
+          title='予約を取り消しますか？'
+          description='この予約を削除します。この操作は元に戻せません。'
+        />
       )}
     </div>
   )
 }
 
-export function RecordingRow({ rec }: { rec: Recording }) {
-  const elapsed = rec.startedAt
-    ? `${Math.round((Date.now() - new Date(rec.startedAt).getTime()) / 60_000)} 分経過`
-    : null
-  const pct =
-    rec.durationSec && rec.startedAt
-      ? Math.min(100, ((Date.now() - new Date(rec.startedAt).getTime()) / (rec.durationSec * 1000)) * 100)
-      : null
+/**
+ * Progress (0–100) of an active recording. Prefers the associated schedule's window
+ * (`startAt`→`endAt`, the planned program length) and falls back to the recording's `durationSec`.
+ */
+export function activeRecordingProgress(
+  rec: Pick<Recording, 'startedAt' | 'durationSec'>,
+  schedule: Pick<RecordingSchedule, 'startAt' | 'endAt'> | undefined,
+  now: number
+): number | null {
+  const start = schedule ? new Date(schedule.startAt).getTime() : new Date(rec.startedAt).getTime()
+  const total = schedule ? new Date(schedule.endAt).getTime() - start : (rec.durationSec ?? 0) * 1000
+  if (!(total > 0)) return null
+  return Math.min(100, Math.max(0, ((now - start) / total) * 100))
+}
+
+/** In-progress recording: status, elapsed time, link to the inspector and a stop action. */
+export function RecordingRow({
+  rec,
+  schedule,
+  now = Date.now(),
+  channelName
+}: {
+  rec: Recording
+  /** Schedule matched via `rec.scheduleId`; supplies the planned window for the progress bar. */
+  schedule?: RecordingSchedule | undefined
+  /** Epoch ms; the parent ticks this so elapsed time and progress stay live. */
+  now?: number
+  channelName?: string | undefined
+}) {
+  const elapsedMin = Math.max(0, Math.round((now - new Date(rec.startedAt).getTime()) / 60_000))
+  const pct = activeRecordingProgress(rec, schedule, now)
 
   return (
-    <div className='flex items-stretch border-b border-border bg-card transition-colors hover:bg-muted/50'>
-      <div className='w-[3px] shrink-0 bg-destructive' />
-      <div className='flex min-w-0 flex-1 flex-col gap-1 px-3 py-2.5'>
+    <div className={ROW_CLS}>
+      <div className='flex min-w-0 flex-1 flex-col gap-1'>
         <span className='truncate text-subheadline font-semibold text-foreground'>{rec.title}</span>
-        <div className='flex flex-wrap items-center gap-2'>
+        <div className='flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted-foreground'>
           <StatusChip variant='rec' dot size='sm'>
             録画中
           </StatusChip>
-          <span className='text-caption text-muted-foreground'>{rec.channelId}</span>
-          {elapsed && <span className='text-caption text-destructive'>{elapsed}</span>}
+          <span>{channelName ?? rec.channelId}</span>
+          <span className='tabular-nums text-destructive'>{elapsedMin} 分経過</span>
           <QualityNote rec={rec} className='text-caption' />
         </div>
         {pct !== null && (
@@ -173,137 +250,144 @@ export function RecordingRow({ rec }: { rec: Recording }) {
           </div>
         )}
       </div>
-      {/* Chase playback: the server streams the growing file while recording continues. */}
-      <div className='flex shrink-0 items-center px-2'>
-        <Button asChild variant='outline' size='sm' className='h-7 gap-1 px-2.5 text-caption font-semibold'>
-          <Link to='/recordings/$id' params={{ id: rec.id }} aria-label={`${rec.title} を追っかけ再生`}>
-            <Play className='size-3 fill-current' />
-            追っかけ再生
-          </Link>
-        </Button>
-      </div>
+      <Button asChild variant='ghost' size='sm' className={ACTION_CLS}>
+        <Link to='/recordings/$id' params={{ id: rec.id }}>
+          詳細
+        </Link>
+      </Button>
+      <ConfirmScheduleAction
+        scheduleId={rec.scheduleId}
+        label='停止'
+        title='録画を停止しますか？'
+        description='録画を中止します。ここまでに録画された内容は保存されない場合があります。'
+      />
     </div>
   )
 }
 
-interface DoneCardProps {
+function RecordedMeta({ rec, channelName }: { rec: Recording; channelName?: string | undefined }) {
+  const dateLabel = format(new Date(rec.startedAt), 'yyyy-MM-dd HH:mm', { locale: ja })
+  return (
+    <div className='flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted-foreground'>
+      <span>{channelName ?? rec.channelId}</span>
+      <span className='tabular-nums'>{dateLabel}</span>
+      {rec.durationSec ? <span className='tabular-nums'>{formatDuration(rec.durationSec)}</span> : null}
+      {rec.sizeBytes ? <span className='tabular-nums'>{formatBytes(rec.sizeBytes)}</span> : null}
+      {rec.encodedProfileId && <span>変換済</span>}
+      <QualityNote rec={rec} />
+    </div>
+  )
+}
+
+interface RecordingAdminRowProps {
   rec: Recording
-  /** Friendly channel name to show under the title (e.g. "NHK総合"). */
   channelName?: string | undefined
   /** Opens the manual encode dialog; omitted → no encode action. */
   onEncode?: ((rec: Recording) => void) | undefined
 }
 
-export function DoneCard({ rec, channelName, onEncode }: DoneCardProps) {
-  const dateLabel = rec.endedAt ? format(new Date(rec.endedAt), 'yyyy/M/d', { locale: ja }) : '—'
-  const durationLabel = rec.durationSec ? formatDuration(rec.durationSec) : null
-  const sizeLabel = rec.sizeBytes ? formatBytes(rec.sizeBytes) : null
-  // Remember which URL failed so a new `?v=` URL (SSE thumbnail-ready) retries automatically.
-  const [failedThumbUrl, setFailedThumbUrl] = useState<string | null>(null)
-  const thumbUrl = rec.thumbnailUrl && rec.thumbnailUrl !== failedThumbUrl ? rec.thumbnailUrl : null
-  const watched = isWatched(rec)
-  const ratio = watched ? null : watchRatio(rec)
-
+/** Borderless admin row for a completed recording: metadata, TS diagnostics and inline actions. */
+export function RecordingAdminRow({ rec, channelName, onEncode }: RecordingAdminRowProps) {
+  const hasFile = rec.filePath !== null
   return (
-    <div className='group/card flex flex-col gap-2'>
-      <Link
-        to='/recordings/$id'
-        params={{ id: rec.id }}
-        className='group flex flex-col gap-2 focus-visible:outline-none'
-      >
-        {/* 16:9 thumbnail with YouTube-style rounding. Flat muted fill
-          when no image is available. */}
-        <div className='relative aspect-video w-full overflow-hidden rounded-xl bg-muted transition-[border-radius] group-hover:rounded-lg group-focus-visible:rounded-lg group-focus-visible:ring-2 group-focus-visible:ring-ring'>
-          {thumbUrl && (
-            <img
-              src={thumbUrl}
-              alt=''
-              loading='lazy'
-              decoding='async'
-              onError={() => setFailedThumbUrl(thumbUrl)}
-              className='absolute inset-0 h-full w-full object-cover'
-            />
-          )}
-          {watched && <WatchedBadge className='absolute left-2 top-2' />}
-          {durationLabel && (
-            <span className='absolute right-2 bottom-2 rounded-md bg-foreground/85 px-1.5 py-0.5 text-caption font-semibold tabular-nums text-background'>
-              {durationLabel}
+    <div className={ROW_CLS}>
+      <div className='flex min-w-0 flex-1 flex-col gap-1'>
+        <div className='flex min-w-0 items-center gap-2'>
+          <StatusChip variant='done' size='sm' className='shrink-0'>
+            完了
+          </StatusChip>
+          {rec.protected && (
+            <span title='保護済み' className='shrink-0 text-primary'>
+              <ShieldCheck aria-label='保護済み' className='size-3.5' />
             </span>
           )}
-          <WatchProgressBar ratio={ratio} />
+          <Link
+            to='/recordings/$id'
+            params={{ id: rec.id }}
+            className='min-w-0 truncate text-subheadline font-semibold text-foreground hover:underline'
+          >
+            {rec.title}
+          </Link>
         </div>
-      </Link>
-
-      {/* Meta rows — title, channel, date + size. Matches YouTube's
-          two-line title + muted metadata below. The encode action sits
-          beside (not inside) the link so it stays a valid, separate control. */}
-      <div className='flex items-start gap-1 px-0.5'>
-        <Link
-          to='/recordings/$id'
-          params={{ id: rec.id }}
-          tabIndex={-1}
-          className='flex min-w-0 flex-1 flex-col gap-0.5'
-        >
-          <h3 className='line-clamp-2 text-subheadline font-semibold leading-[1.3] text-foreground'>{rec.title}</h3>
-          {channelName && <p className='truncate text-footnote text-muted-foreground'>{channelName}</p>}
-          <p className='flex min-w-0 items-center gap-1.5 text-footnote text-muted-foreground'>
-            <span className='truncate'>
-              {dateLabel}
-              {sizeLabel && ` · ${sizeLabel}`}
-            </span>
-            {rec.encodedProfileId && <span className='shrink-0'>· 変換済</span>}
-            <QualityNote rec={rec} />
-          </p>
-        </Link>
+        <RecordedMeta rec={rec} channelName={channelName} />
+      </div>
+      <div className='flex shrink-0 items-center gap-0.5'>
         {onEncode && (
           <Button
             variant='ghost'
             size='icon'
-            className='size-8 shrink-0 text-muted-foreground opacity-70 hover:text-foreground group-hover/card:opacity-100'
+            className='size-8 text-muted-foreground hover:text-foreground'
             aria-label={`${rec.title} をエンコード`}
             title='エンコード'
+            disabled={!hasFile}
             onClick={() => onEncode(rec)}
           >
             <FileCog className='size-4' />
           </Button>
         )}
+        {hasFile && (
+          <Button
+            asChild
+            variant='ghost'
+            size='icon'
+            className='size-8 text-muted-foreground hover:text-foreground'
+            title='ダウンロード'
+          >
+            <a href={`/api/recordings/${rec.id}/file`} download aria-label={`${rec.title} をダウンロード`}>
+              <Download className='size-4' />
+            </a>
+          </Button>
+        )}
+        <DeleteRecordingDialog rec={rec}>
+          <Button
+            variant='ghost'
+            size='icon'
+            className={`size-8 ${DESTRUCTIVE_CLS}`}
+            aria-label={`${rec.title} を削除`}
+            title='削除'
+          >
+            <Trash2 className='size-4' />
+          </Button>
+        </DeleteRecordingDialog>
       </div>
     </div>
   )
 }
 
-export function FailedRecordingRow({ rec }: { rec: Recording }) {
-  const [open, setOpen] = useState(false)
-  const dateLabel = rec.startedAt ? format(new Date(rec.startedAt), 'yyyy-MM-dd HH:mm', { locale: ja }) : '—'
-
+export function FailedRecordingRow({ rec, channelName }: { rec: Recording; channelName?: string | undefined }) {
+  const dateLabel = format(new Date(rec.startedAt), 'yyyy-MM-dd HH:mm', { locale: ja })
   return (
-    <div className='border-b border-border bg-card'>
-      <button
-        type='button'
-        className='flex w-full items-stretch text-left transition-colors hover:bg-muted/50'
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-      >
-        <div className='w-[3px] shrink-0 bg-destructive/50' />
-        <div className='flex min-w-0 flex-1 flex-col gap-1 px-3 py-2.5'>
-          <span className='truncate text-subheadline font-semibold text-foreground'>{rec.title}</span>
-          <div className='flex flex-wrap items-center gap-2'>
-            <StatusChip variant='err' size='sm'>
-              失敗
-            </StatusChip>
-            <span className='text-caption text-muted-foreground'>{rec.channelId}</span>
-            <span className='text-caption text-muted-foreground'>{dateLabel}</span>
-            <span className='text-caption text-destructive'>{open ? '▲ ログ' : '▼ ログ'}</span>
-          </div>
+    <div className={ROW_CLS}>
+      <div className='flex min-w-0 flex-1 flex-col gap-1'>
+        <div className='flex min-w-0 items-center gap-2'>
+          <StatusChip variant='err' size='sm' className='shrink-0'>
+            失敗
+          </StatusChip>
+          <Link
+            to='/recordings/$id'
+            params={{ id: rec.id }}
+            className='min-w-0 truncate text-subheadline font-semibold text-foreground hover:underline'
+          >
+            {rec.title}
+          </Link>
         </div>
-      </button>
-      {open && (
-        <div className='border-t border-border bg-muted/40 px-4 py-2 pl-[19px]'>
-          <p className='text-caption2 text-destructive'>録画に失敗しました</p>
-          <p className='text-caption2 text-muted-foreground'>開始時刻: {rec.startedAt}</p>
-          {rec.filePath && <p className='text-caption2 text-muted-foreground'>ファイル: {rec.filePath}</p>}
+        <div className='flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted-foreground'>
+          <span>{channelName ?? rec.channelId}</span>
+          <span className='tabular-nums'>{dateLabel}</span>
+          {rec.warningReason && <span className='text-destructive'>{rec.warningReason}</span>}
         </div>
-      )}
+      </div>
+      <DeleteRecordingDialog rec={rec}>
+        <Button
+          variant='ghost'
+          size='icon'
+          className={`size-8 ${DESTRUCTIVE_CLS}`}
+          aria-label={`${rec.title} を削除`}
+          title='削除'
+        >
+          <Trash2 className='size-4' />
+        </Button>
+      </DeleteRecordingDialog>
     </div>
   )
 }

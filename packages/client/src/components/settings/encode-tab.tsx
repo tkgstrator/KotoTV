@@ -2,9 +2,9 @@ import { Pencil, Plus, Star, TimerReset, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { BenchmarkHistory } from '@/components/settings/benchmark-history'
+import { EncodeConcurrencySection } from '@/components/settings/encode-concurrency-section'
 import { ProfileDialog } from '@/components/settings/encode-profile-dialog'
 import { SectHead } from '@/components/settings/settings-shared'
-import { StatusChip } from '@/components/shared/status-chip'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -16,8 +16,10 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger
 } from '@/components/ui/alert-dialog'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogTrigger } from '@/components/ui/dialog'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import {
   useBenchmarkEncodeProfile,
   useCreateEncodeProfile,
@@ -26,16 +28,31 @@ import {
   useUpdateEncodeProfile
 } from '@/hooks/use-encode-profiles'
 import {
+  BENCHMARK_UNSUPPORTED_TITLE,
   EMPTY_DRAFT,
+  HW_FULL_LABELS,
   HW_LABELS,
+  isBenchmarkSupportedForCodec,
   QUALITY_LABELS,
   RATE_LABELS,
+  RESOLUTION_LABELS,
+  rateControlLabel,
   TIMING_LABELS,
   toBenchmarkRequest,
   toDraft
 } from '@/lib/encode-profile-options'
 import { cn } from '@/lib/utils'
 import type { CreateEncodeProfile, EncodeProfile } from '@/types/encode-profile'
+
+function qualitySummary(p: EncodeProfile): string {
+  const base =
+    p.mode === 'simple'
+      ? `${QUALITY_LABELS[p.quality]}画質`
+      : p.rateControl === 'cqp'
+        ? `${rateControlLabel(p.hwAccel, 'cqp')} ${p.qpValue}`
+        : `${RATE_LABELS[p.rateControl]} ${p.bitrateKbps} kbps`
+  return p.keepOriginalResolution ? base : `${base} · ${RESOLUTION_LABELS[p.resolution]}`
+}
 
 export function EncodeTab() {
   const { data, isPending, isError } = useEncodeProfiles()
@@ -108,7 +125,8 @@ export function EncodeTab() {
   }
 
   return (
-    <div className='px-5 pb-10 font-sans max-[480px]:px-2.5'>
+    <div className='mx-auto w-full max-w-[1360px] px-4 pb-10 font-sans sm:px-6'>
+      <EncodeConcurrencySection />
       <SectHead
         action={
           <Dialog open={creating} onOpenChange={setCreating}>
@@ -150,113 +168,130 @@ export function EncodeTab() {
       )}
 
       {profiles.length > 0 && (
-        <div className='overflow-hidden rounded-[4px] border border-border'>
-          {profiles.map((p) => (
-            <div
-              key={p.id}
-              className='flex items-center gap-3 border-b border-border bg-card px-4 py-3 last:border-b-0'
-            >
-              <div className='flex min-w-0 flex-1 flex-col gap-0.5'>
-                <div className='flex items-baseline gap-2'>
-                  <span className='truncate text-body font-semibold text-foreground'>{p.name}</span>
-                  {p.isDefault && (
-                    <StatusChip variant='info' size='sm'>
-                      既定
-                    </StatusChip>
-                  )}
-                </div>
-                <div className='flex flex-wrap items-center gap-1.5 text-footnote text-muted-foreground'>
-                  <span className='uppercase'>{p.codec}</span>
-                  <span>·</span>
-                  {p.mode === 'simple' ? (
-                    <span>{QUALITY_LABELS[p.quality]}</span>
-                  ) : p.rateControl === 'cqp' ? (
-                    <span>CQP {p.qpValue}</span>
-                  ) : (
-                    <span>
-                      {RATE_LABELS[p.rateControl]} {p.bitrateKbps}kbps
-                    </span>
-                  )}
-                  <span>·</span>
-                  <span>{TIMING_LABELS[p.timing]}</span>
-                  <span>·</span>
-                  <span>{HW_LABELS[p.hwAccel]}</span>
-                  {p.deleteOriginal && (
-                    <>
-                      <span>·</span>
-                      <span
-                        className='text-amber-600 dark:text-amber-400'
-                        title='エンコード完了後に元の録画ファイルを削除します'
+        <div className='overflow-hidden rounded-lg border border-border bg-card'>
+          <Table>
+            <TableHeader>
+              <TableRow className='hover:bg-transparent'>
+                <TableHead className='pl-4'>プロファイル</TableHead>
+                <TableHead className='hidden md:table-cell'>コーデック / 品質</TableHead>
+                <TableHead className='hidden md:table-cell'>ハードウェア</TableHead>
+                <TableHead className='hidden md:table-cell'>実行タイミング</TableHead>
+                <TableHead className='pr-4 text-right'>操作</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {profiles.map((p) => (
+                <TableRow key={p.id}>
+                  <TableCell className='min-w-0 pl-4 align-middle'>
+                    <div className='flex flex-wrap items-center gap-1.5'>
+                      <span className='truncate font-semibold text-foreground'>{p.name}</span>
+                      {p.isDefault && <Badge variant='default'>既定</Badge>}
+                      {p.deleteOriginal && (
+                        <Badge variant='warning' title='エンコード完了後に元の録画ファイルを削除します'>
+                          元ファイル削除
+                        </Badge>
+                      )}
+                    </div>
+                    <div className='mt-1.5 flex flex-wrap items-center gap-1.5 md:hidden'>
+                      <Badge variant='outline' className='font-mono uppercase'>
+                        {p.codec}
+                      </Badge>
+                      <Badge variant='secondary'>{HW_LABELS[p.hwAccel]}</Badge>
+                      <span className='text-xs tabular-nums text-muted-foreground'>{qualitySummary(p)}</span>
+                      <span className='text-xs text-muted-foreground'>{TIMING_LABELS[p.timing]}</span>
+                    </div>
+                  </TableCell>
+                  <TableCell className='hidden align-middle md:table-cell'>
+                    <div className='flex flex-wrap items-center gap-2'>
+                      <Badge variant='outline' className='font-mono uppercase'>
+                        {p.codec}
+                      </Badge>
+                      <span className='text-sm tabular-nums text-muted-foreground'>{qualitySummary(p)}</span>
+                    </div>
+                  </TableCell>
+                  <TableCell className='hidden align-middle md:table-cell'>
+                    <Badge variant='secondary' title={HW_FULL_LABELS[p.hwAccel]}>
+                      {HW_LABELS[p.hwAccel]}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className='hidden align-middle text-sm text-muted-foreground md:table-cell'>
+                    {TIMING_LABELS[p.timing]}
+                  </TableCell>
+                  <TableCell className='pr-4 align-middle'>
+                    <div className='flex items-center justify-end gap-0.5'>
+                      <Button
+                        variant='ghost'
+                        size='icon-sm'
+                        className='text-muted-foreground hover:text-foreground'
+                        onClick={() => handleRemeasure(p)}
+                        disabled={remeasuringId !== null || !isBenchmarkSupportedForCodec(p.codec)}
+                        title={
+                          isBenchmarkSupportedForCodec(p.codec) ? 'ベンチマーク再測定' : BENCHMARK_UNSUPPORTED_TITLE
+                        }
+                        aria-label='ベンチマーク再測定'
                       >
-                        元ファイル削除
-                      </span>
-                    </>
-                  )}
-                </div>
-              </div>
-              <Button
-                variant='ghost'
-                size='icon'
-                className='size-9 text-muted-foreground hover:text-foreground'
-                onClick={() => handleRemeasure(p)}
-                disabled={remeasuringId !== null}
-                aria-label='このプロファイルで再測定'
-              >
-                <TimerReset className={cn('size-4', remeasuringId === p.id && 'animate-spin')} />
-              </Button>
-              <Button
-                variant='ghost'
-                size='icon'
-                className='size-9 text-muted-foreground hover:text-foreground'
-                onClick={() => handleSetDefault(p)}
-                disabled={p.isDefault || updateMutation.isPending}
-                aria-label='既定にする'
-              >
-                <Star className={cn('size-4', p.isDefault && 'fill-primary text-primary')} />
-              </Button>
-              <Button
-                variant='ghost'
-                size='icon'
-                className='size-9 text-muted-foreground hover:text-foreground'
-                onClick={() => setEditing(p)}
-                aria-label='編集'
-              >
-                <Pencil className='size-4' />
-              </Button>
-              <AlertDialog>
-                <AlertDialogTrigger asChild>
-                  <Button
-                    variant='ghost'
-                    size='icon'
-                    className='size-9 text-destructive hover:bg-destructive/10 hover:text-destructive'
-                    disabled={deleteMutation.isPending}
-                    aria-label='削除'
-                  >
-                    <Trash2 className='size-4' />
-                  </Button>
-                </AlertDialogTrigger>
-                <AlertDialogContent>
-                  <AlertDialogHeader>
-                    <AlertDialogTitle>プロファイルを削除しますか？</AlertDialogTitle>
-                    <AlertDialogDescription>
-                      「{p.name}」を削除します。このプロファイルを参照していたルール・予約は
-                      「エンコードしない」扱いに戻ります。
-                    </AlertDialogDescription>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter>
-                    <AlertDialogCancel className='text-footnote'>キャンセル</AlertDialogCancel>
-                    <AlertDialogAction
-                      variant='destructive'
-                      className='text-footnote'
-                      onClick={() => handleDelete(p.id)}
-                    >
-                      削除
-                    </AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
-            </div>
-          ))}
+                        <TimerReset className={cn('size-4', remeasuringId === p.id && 'animate-spin')} />
+                      </Button>
+                      <Button
+                        variant='ghost'
+                        size='icon-sm'
+                        className='text-muted-foreground hover:text-foreground'
+                        onClick={() => handleSetDefault(p)}
+                        disabled={p.isDefault || updateMutation.isPending}
+                        title='既定に設定'
+                        aria-label='既定に設定'
+                      >
+                        <Star className={cn('size-4', p.isDefault && 'fill-primary text-primary')} />
+                      </Button>
+                      <Button
+                        variant='ghost'
+                        size='icon-sm'
+                        className='text-muted-foreground hover:text-foreground'
+                        onClick={() => setEditing(p)}
+                        title='編集'
+                        aria-label='編集'
+                      >
+                        <Pencil className='size-4' />
+                      </Button>
+                      <AlertDialog>
+                        <AlertDialogTrigger asChild>
+                          <Button
+                            variant='ghost'
+                            size='icon-sm'
+                            className='text-destructive hover:bg-destructive/10 hover:text-destructive'
+                            disabled={deleteMutation.isPending}
+                            title='削除'
+                            aria-label='削除'
+                          >
+                            <Trash2 className='size-4' />
+                          </Button>
+                        </AlertDialogTrigger>
+                        <AlertDialogContent>
+                          <AlertDialogHeader>
+                            <AlertDialogTitle>プロファイルを削除しますか？</AlertDialogTitle>
+                            <AlertDialogDescription>
+                              「{p.name}」を削除します。このプロファイルを参照していたルール・予約は
+                              「エンコードしない」扱いに戻ります。
+                            </AlertDialogDescription>
+                          </AlertDialogHeader>
+                          <AlertDialogFooter>
+                            <AlertDialogCancel className='text-footnote'>キャンセル</AlertDialogCancel>
+                            <AlertDialogAction
+                              variant='destructive'
+                              className='text-footnote'
+                              onClick={() => handleDelete(p.id)}
+                            >
+                              削除
+                            </AlertDialogAction>
+                          </AlertDialogFooter>
+                        </AlertDialogContent>
+                      </AlertDialog>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         </div>
       )}
 
@@ -274,7 +309,9 @@ export function EncodeTab() {
         />
       )}
 
-      <BenchmarkHistory />
+      <div className='mt-8'>
+        <BenchmarkHistory />
+      </div>
     </div>
   )
 }

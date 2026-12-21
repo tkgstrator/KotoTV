@@ -3,6 +3,7 @@
 // Persistence: every run writes a BenchmarkLog row and prunes to the last 100.
 
 import { type BenchmarkArgsOptions, buildBenchmarkArgs } from '@server/lib/ffmpeg'
+import { type DbHwAccel, fromFfmpegHwAccel } from '@server/lib/ffmpeg-video'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
 import { notifyEncodeActivityChanged } from '@server/services/encode-hooks'
@@ -42,9 +43,8 @@ export function isBenchmarkBusy(): boolean {
 }
 
 export type BenchmarkProfileOpts = BenchmarkArgsOptions & {
-  // DB-layer hwAccel — 'cpu' maps to ffmpeg's 'none'; 'qsv' is not in the DB enum
-  // so it maps to 'cpu' for storage purposes.
-  dbHwAccel?: 'cpu' | 'nvenc' | 'vaapi'
+  // DB-layer hwAccel — 'cpu' maps to ffmpeg's 'none'; every other backend is identical.
+  dbHwAccel?: DbHwAccel
   codec: 'avc' | 'hevc'
   rateControl: 'cbr' | 'vbr' | 'cqp'
   resolution: 'hd1080' | 'hd720' | 'sd480'
@@ -59,7 +59,7 @@ export type BenchmarkProfileOpts = BenchmarkArgsOptions & {
  * Throws Error('benchmark_busy') if another run is already in progress.
  * The HTTP route translates this to HTTP 409.
  *
- * @param opts  FFmpeg benchmark options (hwAccel is the ffmpeg type: 'none'|'nvenc'|'qsv'|'vaapi').
+ * @param opts  FFmpeg benchmark options (hwAccel is the ffmpeg type: 'none'|'nvenc'|'qsv'|'vaapi'|'amf').
  * @param overrides  Test-only overrides (timeoutMs).
  */
 export async function benchmarkProfile(
@@ -189,10 +189,8 @@ async function runOnce(opts: BenchmarkProfileOpts, timeoutMs: number): Promise<B
 }
 
 async function persistResult(opts: BenchmarkProfileOpts, result: BenchmarkResult): Promise<void> {
-  // Map ffmpeg HwAccel ('none'/'qsv') to the DB HwAccelType enum ('cpu'/'vaapi').
-  // 'qsv' is not in the DB enum; store as 'cpu' (best approximation for history).
-  const dbHwAccel: 'cpu' | 'nvenc' | 'vaapi' =
-    opts.hwAccel === 'nvenc' ? 'nvenc' : opts.hwAccel === 'vaapi' ? 'vaapi' : 'cpu'
+  // Map ffmpeg HwAccel to the DB HwAccelType enum ('none' -> 'cpu', others identical).
+  const dbHwAccel: DbHwAccel = fromFfmpegHwAccel(opts.hwAccel)
 
   await prisma.$transaction(async (tx) => {
     await tx.benchmarkLog.create({

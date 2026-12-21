@@ -4,7 +4,7 @@
 
 ## プロジェクト
 
-KonomiTV クローン。Bun + Hono (Prisma + Postgres) / Vite + React + TanStack Router + Shadcn/ui / FFmpeg → HLS。外出先ライブ視聴が最重要要件、将来 tvOS/FireTV 移植を見据える。
+KonomiTV クローン。Bun + Hono (Prisma + Postgres) / Vite + React + TanStack Router + Shadcn/ui / FFmpeg → HLS。外出先ライブ視聴が最重要要件で、視聴体験は Apple（将来 Android）ネイティブクライアントが担う。`packages/client`（Web UI）は**サーバー管理コンソール**（ダッシュボード・録画管理・ユーザー管理・システム設定）。
 
 - 詳細: [`docs/plans/roadmap.md`](docs/plans/roadmap.md)
 - ユーザー向けサマリ: [`README.md`](README.md)
@@ -21,10 +21,10 @@ KonomiTV クローン。Bun + Hono (Prisma + Postgres) / Vite + React + TanStack
 | Transcode | **FFmpeg** | HW: `nvenc` / `qsv` / `vaapi` / `none`。`HW_ACCEL_TYPE` env |
 | HLS | tmpfs | `/app/data/hls/<sessionId>/`、`-hls_flags delete_segments` |
 | Client build | **Vite** | `@tanstack/router-plugin`、`@tailwindcss/vite` |
-| Client UI | **React 19 + Tailwind v4 + Shadcn/ui** | 純黒/純白禁止、Shadcn トークンを使う |
+| Client UI | **React 19 + Tailwind v4 + Shadcn/ui** | `packages/client` = サーバー管理コンソール。純黒/純白禁止、Shadcn トークンを使う |
 | Routing | **TanStack Router** (file-based) | `src/routes/**/*.tsx`、`routeTree.gen.ts` 自動生成 |
 | Data | **TanStack Query** | キー `[resource, ...params]`、narrowly invalidate |
-| Player | **hls.js** | `<HlsPlayer>` は 1 個、live/recording で共有 |
+| Player | ネイティブクライアント | Web UI に動画プレイヤーは持たない（`hls.js` / `mpegts.js` は削除済み） |
 | Lint/Format | **Biome** | 4 層で強制 (フック / Stop / QA / CI) |
 | Logger | `pino` | JSON、requestId 付き |
 | Container | Docker Compose | mirakc + postgres + app (prod)。dev は devcontainer |
@@ -40,7 +40,7 @@ KonomiTV クローン。Bun + Hono (Prisma + Postgres) / Vite + React + TanStack
 | [`planner`](.claude/agents/planner.md) | `docs/plans/*.md` 執筆。設計判断 |
 | [`designer`](.claude/agents/designer.md) | `docs/mocks/<slug>/` に HTML バリアントを複数提示 → ユーザー選定。実装はしない |
 | [`backend`](.claude/agents/backend.md) | `packages/server/**` 以外 transcoder/stream-manager/ffmpeg.ts。Hono / Prisma / Mirakc クライアント |
-| [`frontend`](.claude/agents/frontend.md) | `packages/client/**`。選ばれたモックを React / TanStack Router / Shadcn / hls.js で実装 |
+| [`frontend`](.claude/agents/frontend.md) | `packages/client/**`（管理コンソール）。選ばれたモックを React / TanStack Router / Shadcn で実装 |
 | [`streaming`](.claude/agents/streaming.md) | FFmpeg コマンド、`Bun.spawn`、HLS セッション管理、ストリーム HTTP |
 | [`devops`](.claude/agents/devops.md) | `Dockerfile` / `compose.yaml` / CI / HW accel 配線 |
 | [`qa`](.claude/agents/qa.md) | 型チェック + biome + commitlint フォーマットでコミット |
@@ -56,7 +56,7 @@ KonomiTV クローン。Bun + Hono (Prisma + Postgres) / Vite + React + TanStack
 | [`prisma-postgres`](.claude/skills/prisma-postgres/SKILL.md) | Prisma schema / migration / client instantiation |
 | [`mirakc`](.claude/skills/mirakc/SKILL.md) | Mirakc REST 連携 |
 | [`ffmpeg-hls`](.claude/skills/ffmpeg-hls/SKILL.md) | FFmpeg 起動、HLS 出力、セッション管理 |
-| [`hls-player`](.claude/skills/hls-player/SKILL.md) | `<HlsPlayer>` と `useLiveStream` |
+| [`hls-player`](.claude/skills/hls-player/SKILL.md) | （レガシー）旧 Web `<HlsPlayer>`。Web UI からは削除済み |
 | [`tanstack-router`](.claude/skills/tanstack-router/SKILL.md) | file-based routing、Zod search, loader 連携 |
 | [`tanstack-query-best-practices`](.claude/skills/tanstack-query-best-practices/SKILL.md) | query keys / invalidation / mutation |
 | [`shadcn`](.claude/skills/shadcn/SKILL.md) | Shadcn/ui 追加・構成・MCP 経由の利用 |
@@ -87,6 +87,14 @@ Biome ルール = [`biome.json`](biome.json)。コミット規約 = [`.commitlin
 
 ## 不変ルール（memory 由来）
 
+### Web UI（`packages/client`）の責務
+- **`packages/client` はサーバー管理コンソール専用**。ライブ視聴・番組表（EPG グリッド）・動画プレイヤー（HLS/MPEG-TS）・視聴進捗/続きを見る UI は Web に実装しない（視聴体験は Apple / 将来の Android ネイティブクライアントが担当）。
+- Web UI の対象範囲：管理ダッシュボード（`/`）、録画管理・詳細インスペクタ（`/recordings/*`）、ユーザー管理・Quick Connect 承認・セッション管理（`/users`）、システム稼働状況・診断ログ・エンコード設定（`/settings`）。
+- **UI コンポーネントはすべて shadcn/ui（`packages/client/src/components/ui/*`）をベースに構築する**。生 HTML の `<input>` / `<select>` / `<textarea>` / `<table>` や自前モーダル・タブ・OTP 入力などは書かず、不足するプリミティブは shadcn/ui から追加して使う。
+- `packages/server` の視聴系 API（ライブ配信・VOD・追っかけ再生・EPG・視聴履歴/レジューム・マルチ音声）はネイティブクライアント向けに維持する。
+
+### 共通
+
 - **`bun` / `bunx` 固定**。npx/npm/yarn は使わない。
 - **ファイル名はケバブケース（kebab-case）統一**（TanStack Router の `$id` / `__root` 等ルート規約を除く）。Biome `useFilenamingConvention` で強制。
 - **import は `@/`（client）・`@server/`（server）エイリアス統一、`.js`/`.ts` 拡張子禁止**。Biome `noRestrictedImports` で強制。
@@ -104,7 +112,7 @@ Biome ルール = [`biome.json`](biome.json)。コミット規約 = [`.commitlin
 |--------------|---------------|
 | "Phase N やって" | `/compose` → planner → 承認 → 並列実行 |
 | "ちょっと修正して (1 ファイル)" | 単体 specialist に直接投げる。planner スキップ |
-| "EPG 画面作って" | `/compose` → planner → designer (3 案) → ユーザー選定 → backend/frontend 並列 |
+| "管理画面を追加して" | `/compose` → planner → designer (3 案) → ユーザー選定 → backend/frontend 並列 |
 | "画面デザインだけ検討" | `designer` 単体 (実装は後日) |
 | "FFmpeg 周り直して" | `streaming` 単体 |
 | "Dockerfile 直して" | `devops` 単体 |

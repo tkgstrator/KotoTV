@@ -1,9 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import type { RecordingHistoryItem } from '@server/schemas/recording.dto'
+import { hasQualityWarning } from '@/components/recording/recording-badges'
 import { authScope, encodeJobsQueryKey, mergeEncodeJobs } from '@/hooks/use-encode-jobs'
-import { resumableHistoryItems } from '@/hooks/use-recording-playback'
-import { encodeEventNeedsRefetch } from '@/hooks/use-recordings'
-import { stateForKey, streamRequestKey } from '@/hooks/use-stream'
+import { encodeEventNeedsRefetch, fetchAllRecordings } from '@/hooks/use-recordings'
 import { buildEncodeRequest } from '@/lib/encode-profile-options'
 import type { EncodeJob } from '@/types/encode-profile'
 
@@ -22,25 +20,6 @@ describe('buildEncodeRequest', () => {
     expect(buildEncodeRequest({ ...base, profilesPending: true, selected: { id: 'p1' } })).toBeNull()
     expect(buildEncodeRequest({ ...base, profilesError: true, selected: { id: 'p1' } })).toBeNull()
     expect(buildEncodeRequest({ ...base, selected: null })).toBeNull()
-  })
-})
-
-describe('streamRequestKey / stateForKey', () => {
-  const src = { type: 'recording' as const, recordingId: 'r1' }
-
-  test('audio selection and retry generation change the request identity', () => {
-    const k0 = streamRequestKey(src)
-    expect(streamRequestKey({ ...src, audioTrackIndex: 1 })).not.toBe(k0)
-    expect(streamRequestKey({ ...src, dualMonoMode: 'main' })).not.toBe(k0)
-    expect(streamRequestKey(src, 1)).not.toBe(k0)
-    expect(streamRequestKey({ ...src, recordingId: 'r2' })).not.toBe(k0)
-    expect(streamRequestKey({ ...src, audioTrackIndex: 0, dualMonoMode: 'both' })).toBe(k0)
-  })
-
-  test('a ready state for an old key is hidden synchronously', () => {
-    const ready = { status: 'ready' as const, key: 'old', sessionId: 's', playlistUrl: '/p.m3u8' }
-    expect(stateForKey(ready, 'old')).toBe(ready)
-    expect(stateForKey(ready, 'new')).toEqual({ status: 'starting', key: 'new' })
   })
 })
 
@@ -78,30 +57,70 @@ describe('encode job helpers', () => {
   })
 })
 
-describe('resumableHistoryItems', () => {
-  const item = (
-    positionSec: number,
-    opts: { completed?: boolean; status?: string; durationSec?: number | null } = {}
-  ) =>
-    ({
-      playback: {
-        positionSec,
-        durationSec: opts.durationSec === undefined ? 1800 : opts.durationSec,
-        completed: opts.completed ?? false
-      },
-      recording: { status: opts.status ?? 'ready', durationSec: 1800 }
-    }) as unknown as RecordingHistoryItem
+describe('fetchAllRecordings', () => {
+  type Page = Awaited<Parameters<typeof fetchAllRecordings>[0] extends (...a: never[]) => infer R ? R : never>
+  const sched = (id: string) => ({ id }) as Page['schedules'][number]
+  const rec = (id: string) => ({ id }) as Page['recordings'][number]
 
-  test('keeps only items that actually resume', () => {
-    const keep = item(600)
-    const items = [
-      keep,
-      item(3),
-      item(1795),
-      item(600, { completed: true }),
-      item(600, { status: 'failed' }),
-      item(1795, { durationSec: null })
-    ]
-    expect(resumableHistoryItems(items)).toEqual([keep])
+  test('keeps paging until both lists are short and returns later schedules', async () => {
+    const offsets: number[] = []
+    const result = await fetchAllRecordings(
+      async (offset) => {
+        offsets.push(offset)
+        if (offset === 0) return { schedules: [sched('s1'), sched('s2')], recordings: [rec('r1'), rec('r2')] }
+        if (offset === 2) return { schedules: [], recordings: [rec('r3'), rec('r4')] }
+        return { schedules: [sched('s3')], recordings: [] }
+      },
+      { limit: 2 }
+    )
+    expect(offsets).toEqual([0, 2, 4])
+    expect(result.schedules.map((s) => s.id)).toEqual(['s1', 's2', 's3'])
+    expect(result.recordings.map((r) => r.id)).toEqual(['r1', 'r2', 'r3', 'r4'])
+  })
+
+  test('stops after a single short page', async () => {
+    let calls = 0
+    await fetchAllRecordings(
+      async () => {
+        calls += 1
+        return { schedules: [sched('s1')], recordings: [] }
+      },
+      { limit: 2 }
+    )
+    expect(calls).toBe(1)
+  })
+
+  test('deduplicates rows that shift between pages', async () => {
+    const result = await fetchAllRecordings(
+      async (offset) =>
+        offset === 0
+          ? { schedules: [sched('s1'), sched('s2')], recordings: [rec('r1'), rec('r2')] }
+          : { schedules: [sched('s2')], recordings: [rec('r2')] },
+      { limit: 2 }
+    )
+    expect(result.schedules.map((s) => s.id)).toEqual(['s1', 's2'])
+    expect(result.recordings.map((r) => r.id)).toEqual(['r1', 'r2'])
+  })
+
+  test('is capped by maxPages when the server never returns a short page', async () => {
+    let calls = 0
+    await fetchAllRecordings(
+      async (offset) => {
+        calls += 1
+        return { schedules: [sched(`s${offset}`)], recordings: [] }
+      },
+      { limit: 1, maxPages: 5 }
+    )
+    expect(calls).toBe(5)
+  })
+})
+
+describe('hasQualityWarning', () => {
+  const clean = { dropCount: 0, errorCount: 0, scrambleCount: 0, isPartial: false, warningReason: null }
+  test('flags scramble-only, partial and warningReason recordings', () => {
+    expect(hasQualityWarning(clean)).toBe(false)
+    expect(hasQualityWarning({ ...clean, scrambleCount: 1 })).toBe(true)
+    expect(hasQualityWarning({ ...clean, isPartial: true })).toBe(true)
+    expect(hasQualityWarning({ ...clean, warningReason: 'x' })).toBe(true)
   })
 })

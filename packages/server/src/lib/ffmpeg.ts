@@ -22,6 +22,7 @@ import {
 // Back-compat re-exports for existing importers only. New code imports from the split modules directly.
 export { buildThumbnailArgs, THUMBNAIL_WIDTH, type ThumbnailArgsOptions } from '@server/lib/ffmpeg-io'
 export {
+  _resetQsvDeviceCacheForTests,
   _resetVaapiDeviceCacheForTests,
   type Codec,
   type HwAccel,
@@ -30,8 +31,14 @@ export {
   type RateControl,
   type Resolution,
   resolutionFor,
+  resolveQsvDevice,
   resolveVaapiDevice
 } from '@server/lib/ffmpeg-video'
+
+/** VAAPI/QSV upload to hardware surfaces inside `-vf`; `-s` after `hwupload` would break the graph. */
+function usesHwUpload(hwAccel: HwAccel): boolean {
+  return hwAccel === 'vaapi' || hwAccel === 'qsv'
+}
 
 /** Phase 2 audio selection shared by every stream builder. Defaults reproduce Phase 1 args exactly. */
 export type AudioArgsOptions = {
@@ -105,12 +112,12 @@ export function buildFfmpegArgs(opts: FfmpegArgsOptions): string[] {
   const keepOriginalResolution = opts.keepOriginalResolution !== false
   const gop = preset.fps * segmentSeconds
 
-  // VAAPI must scale inside the single `-vf` chain (never `-s` after `hwupload`).
+  // VAAPI/QSV must scale inside the single `-vf` chain (never `-s` after `hwupload`).
   const targetDims =
     !keepOriginalResolution && opts.resolution
       ? RESOLUTION_DIMENSIONS[opts.resolution]
       : { width: preset.width, height: preset.height }
-  const sizeFlag = hwAccel !== 'vaapi' && keepOriginalResolution ? ['-s', `${preset.width}x${preset.height}`] : []
+  const sizeFlag = !usesHwUpload(hwAccel) && keepOriginalResolution ? ['-s', `${preset.width}x${preset.height}`] : []
 
   const videoFlags = buildVideoFlags({
     hwAccel,
@@ -172,7 +179,7 @@ function buildDirectStreamCore(opts: DirectStreamArgsOptions, gopSeconds: number
   const { hwAccel, codec, quality, inputUrl, mirakurunPriority = 0, audioBitrate = 128 } = opts
   const preset = QUALITY_PRESETS[quality]
   const gop = preset.fps * gopSeconds
-  const sizeFlag = hwAccel !== 'vaapi' ? ['-s', `${preset.width}x${preset.height}`] : []
+  const sizeFlag = usesHwUpload(hwAccel) ? [] : ['-s', `${preset.width}x${preset.height}`]
   const videoFlags = buildVideoFlags({
     hwAccel,
     codec,
@@ -263,7 +270,7 @@ export function buildRecordingHlsArgs(opts: RecordingHlsArgsOptions): string[] {
   const { inputPath, outputDir, codec, quality, hwAccel, audioBitrate = 128, segmentSeconds = 4 } = opts
   const preset = QUALITY_PRESETS[quality]
   const gop = preset.fps * segmentSeconds
-  const sizeFlag = hwAccel !== 'vaapi' ? ['-s', `${preset.width}x${preset.height}`] : []
+  const sizeFlag = usesHwUpload(hwAccel) ? [] : ['-s', `${preset.width}x${preset.height}`]
 
   const videoFlags = buildVideoFlags({
     hwAccel,
@@ -338,7 +345,8 @@ export function buildBenchmarkArgs(opts: BenchmarkArgsOptions): string[] {
     rateControl,
     qpValue,
     keep: true,
-    targetDims: RESOLUTION_DIMENSIONS.hd1080,
+    // The lavfi source is already 1080p: only VAAPI keeps its explicit scale_vaapi stage.
+    targetDims: hwAccel === 'vaapi' ? RESOLUTION_DIMENSIONS.hd1080 : null,
     gop: 60,
     deinterlace: false
   })

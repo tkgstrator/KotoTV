@@ -95,7 +95,7 @@ function RuleRow({ rule, canEdit }: { rule: RecordingRule; canEdit: boolean }) {
   return (
     <div
       className={cn(
-        'group items-center gap-3 border-b border-border bg-card px-4 py-2.5 transition-colors hover:bg-muted/40',
+        'group items-center gap-3 border-b border-border/70 px-4 py-2.5 transition-colors hover:bg-muted/40',
         // Mobile: toggle + name column + actions stack as a 3-col flex.
         // Desktop: share the exact grid template with the column header
         // below so every field lines up perfectly regardless of content.
@@ -160,106 +160,10 @@ function RuleRow({ rule, canEdit }: { rule: RecordingRule; canEdit: boolean }) {
   )
 }
 
-// ─── Dummy data ─────────────────────────────────────────────────────────────
-//
-// Fallback rules while the backend endpoints are still being built
-// (docs/plans/phase-4-recording-rules.md). Swap out when real data lands.
-
-const DUMMY_DEFAULTS = {
-  excludeReruns: false,
-  newOnly: false,
-  marginStartMinutes: 0,
-  marginEndMinutes: 0,
-  minDurationMinutes: 0,
-  keepLatestN: 0,
-  encodeProfileId: null
-} as const
-
-const DUMMY_RULES: RecordingRule[] = [
-  {
-    id: 'rule-1',
-    name: 'NHK 総合 夜のニュース',
-    enabled: true,
-    keyword: 'ニュース',
-    keywordMode: 'literal',
-    keywordTarget: 'title',
-    excludeKeyword: null,
-    channelIds: ['gr-1024'],
-    genres: ['ニュース/報道'],
-    dayOfWeek: [1, 2, 3, 4, 5],
-    timeStartMinutes: 19 * 60,
-    timeEndMinutes: 22 * 60,
-    priority: 10,
-    avoidDuplicates: true,
-    ...DUMMY_DEFAULTS,
-    createdAt: '2026-04-10T09:00:00.000Z',
-    updatedAt: '2026-04-15T09:00:00.000Z'
-  },
-  {
-    id: 'rule-2',
-    name: 'アニメ 自動録画',
-    enabled: true,
-    keyword: '.*',
-    keywordMode: 'regex',
-    keywordTarget: 'title',
-    excludeKeyword: '再放送',
-    channelIds: ['gr-1031', 'bs-211'],
-    genres: ['アニメ/特撮'],
-    dayOfWeek: [0, 1, 2, 3, 4, 5, 6],
-    timeStartMinutes: null,
-    timeEndMinutes: null,
-    priority: 20,
-    avoidDuplicates: true,
-    ...DUMMY_DEFAULTS,
-    excludeReruns: true,
-    createdAt: '2026-03-22T12:00:00.000Z',
-    updatedAt: '2026-04-18T03:00:00.000Z'
-  },
-  {
-    id: 'rule-3',
-    name: 'ドキュメンタリー 自動録画',
-    enabled: true,
-    keyword: 'ガイアの夜明け|プロフェッショナル|クローズアップ現代',
-    keywordMode: 'regex',
-    keywordTarget: 'title_description',
-    excludeKeyword: null,
-    channelIds: [],
-    genres: ['ドキュメンタリー/教養'],
-    dayOfWeek: [1, 2, 3, 4, 5],
-    timeStartMinutes: 20 * 60,
-    timeEndMinutes: 24 * 60,
-    priority: 30,
-    avoidDuplicates: true,
-    ...DUMMY_DEFAULTS,
-    createdAt: '2026-02-14T08:00:00.000Z',
-    updatedAt: '2026-04-01T08:00:00.000Z'
-  },
-  {
-    id: 'rule-4',
-    name: 'NHK BS 特集',
-    enabled: false,
-    keyword: '特集',
-    keywordMode: 'literal',
-    keywordTarget: 'title',
-    excludeKeyword: null,
-    channelIds: ['bs-101'],
-    genres: [],
-    dayOfWeek: [5, 6],
-    timeStartMinutes: 21 * 60,
-    timeEndMinutes: 24 * 60,
-    priority: 40,
-    avoidDuplicates: false,
-    ...DUMMY_DEFAULTS,
-    createdAt: '2026-01-05T10:00:00.000Z',
-    updatedAt: '2026-03-28T10:00:00.000Z'
-  }
-]
-
 function RecordingRulesPage() {
   const canManageServer = useCanManageServer()
   const { data, isPending, isError } = useRecordingRules()
-  const realRules = data?.rules ?? []
-  const rules = realRules.length > 0 ? realRules : DUMMY_RULES
+  const rules = data?.rules ?? []
 
   return (
     <>
@@ -299,15 +203,23 @@ function RecordingRulesPage() {
 
       {isError && (
         <div className='px-4 py-12'>
-          <div className='inline-block rounded-sm border border-destructive/30 bg-destructive/8 px-3.5 py-2.5 text-footnote text-destructive'>
+          <div className='inline-block rounded-md border border-destructive/30 bg-destructive/8 px-3.5 py-2.5 text-footnote text-destructive'>
             ルール一覧の取得に失敗しました
           </div>
         </div>
       )}
 
       {!isPending && !isError && rules.length === 0 && (
-        <div className='px-4 py-16 text-center'>
-          <p className='text-body text-muted-foreground'>まだ録画ルールがありません</p>
+        <div className='flex flex-col items-center gap-3 px-4 py-16 text-center'>
+          <p className='text-body text-muted-foreground'>録画ルールはまだ登録されていません</p>
+          {canManageServer && (
+            <Link to='/recordings/rules/new'>
+              <Button variant='outline' size='sm' className='h-8 gap-1.5 px-3 text-footnote'>
+                <Plus className='size-4' />
+                最初のルールを作成
+              </Button>
+            </Link>
+          )}
         </div>
       )}
 

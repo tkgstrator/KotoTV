@@ -15,9 +15,10 @@ import {
   AlertDialogTrigger
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useBenchmarkHistory, useDeleteBenchmarkHistory } from '@/hooks/use-encode-profiles'
-import { HW_LABELS } from '@/lib/encode-profile-options'
+import { HW_FULL_LABELS, HW_LABELS } from '@/lib/encode-profile-options'
 import { cn } from '@/lib/utils'
 
 /** Collapsible table of past encoder benchmark runs (extracted from the encode tab). */
@@ -76,21 +77,33 @@ export function BenchmarkHistory() {
             </p>
           ) : (
             <div className='max-h-[400px] overflow-auto'>
-              <table className='w-full text-footnote'>
-                <thead>
-                  <tr className='border-b border-border bg-muted/40 text-left text-caption2 font-semibold uppercase tracking-wider text-muted-foreground'>
-                    <th className='w-[140px] px-3 py-2'>プロファイル</th>
-                    <th className='px-3 py-2'>コーデック</th>
-                    <th className='px-3 py-2'>HW支援</th>
-                    <th className='px-3 py-2'>解像度</th>
-                    <th className='px-3 py-2 tabular-nums'>fps</th>
-                    <th className='px-3 py-2'>実行日</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table className='w-full text-footnote'>
+                <TableHeader>
+                  <TableRow className='border-b border-border bg-muted/40 text-left text-caption2 font-semibold uppercase tracking-wider text-muted-foreground'>
+                    <TableHead className='h-auto whitespace-normal font-semibold text-muted-foreground w-[140px] px-3 py-2'>
+                      プロファイル
+                    </TableHead>
+                    <TableHead className='h-auto whitespace-normal font-semibold text-muted-foreground px-3 py-2'>
+                      コーデック
+                    </TableHead>
+                    <TableHead className='h-auto whitespace-normal font-semibold text-muted-foreground px-3 py-2'>
+                      HW支援
+                    </TableHead>
+                    <TableHead className='h-auto whitespace-normal font-semibold text-muted-foreground px-3 py-2'>
+                      解像度
+                    </TableHead>
+                    <TableHead className='h-auto whitespace-normal font-semibold text-muted-foreground px-3 py-2 tabular-nums'>
+                      fps
+                    </TableHead>
+                    <TableHead className='h-auto whitespace-normal font-semibold text-muted-foreground px-3 py-2'>
+                      実行日
+                    </TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {history.data?.items.map((row) => (
-                    <tr key={row.id} className='border-b border-border/50 last:border-b-0'>
-                      <td className='w-[140px] px-3 py-2'>
+                    <TableRow key={row.id} className='border-b border-border/50 last:border-b-0'>
+                      <TableCell className='whitespace-normal w-[140px] px-3 py-2'>
                         {row.profileName ? (
                           <TooltipProvider>
                             <Tooltip>
@@ -105,12 +118,19 @@ export function BenchmarkHistory() {
                         ) : (
                           <span className='text-muted-foreground'>—</span>
                         )}
-                      </td>
-                      <td className='px-3 py-2 uppercase'>{row.codec}</td>
-                      <td className='px-3 py-2'>{HW_LABELS[row.hwAccel]}</td>
+                      </TableCell>
+                      <TableCell className='whitespace-normal px-3 py-2 uppercase'>{row.codec}</TableCell>
+                      <TableCell className='whitespace-normal px-3 py-2' title={HW_FULL_LABELS[row.hwAccel]}>
+                        {HW_LABELS[row.hwAccel]}
+                      </TableCell>
                       {/* Benchmark always runs at 1080p regardless of the profile's target — pin the label. */}
-                      <td className='px-3 py-2 text-muted-foreground'>1080p</td>
-                      <td className={cn('px-3 py-2 tabular-nums', row.ok ? 'text-foreground' : 'text-destructive')}>
+                      <TableCell className='whitespace-normal px-3 py-2 text-muted-foreground'>1080p</TableCell>
+                      <TableCell
+                        className={cn(
+                          'whitespace-normal px-3 py-2 tabular-nums',
+                          row.ok ? 'text-foreground' : 'text-destructive'
+                        )}
+                      >
                         {row.ok || !row.reason ? (
                           <span>{row.fps.toFixed(1)}</span>
                         ) : (
@@ -125,14 +145,14 @@ export function BenchmarkHistory() {
                             </Tooltip>
                           </TooltipProvider>
                         )}
-                      </td>
-                      <td className='px-3 py-2 tabular-nums text-muted-foreground'>
+                      </TableCell>
+                      <TableCell className='whitespace-normal px-3 py-2 tabular-nums text-muted-foreground'>
                         {format(toDate(row.createdAt), 'yyyy/MM/dd HH:mm', { locale: ja })}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
           )}
         </div>

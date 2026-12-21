@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/api/client'
 
 export interface AuthUser {
@@ -40,6 +40,25 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
   return fallback
 }
 
+/**
+ * Query prefixes whose data belongs to a specific signed-in account (or to the
+ * admin role). They are *removed* — not just invalidated — on logout or account
+ * switch so the next viewer never sees the previous account's cached data.
+ */
+export const USER_SCOPED_QUERY_KEYS = [
+  ['users'],
+  ['auth', 'sessions'],
+  ['health'], // also covers ['health', 'logs', subsystem]
+  ['recordings'],
+  ['recording-tracks'],
+  ['encode-jobs'],
+  ['encode-settings']
+] as const
+
+export function clearUserScopedQueries(qc: QueryClient): void {
+  for (const queryKey of USER_SCOPED_QUERY_KEYS) qc.removeQueries({ queryKey })
+}
+
 export function useAuthStatus() {
   return useQuery<AuthStatus>({
     queryKey: ['auth', 'status'],
@@ -73,13 +92,14 @@ export function useSetupAdmin() {
           ...(setupToken ? { setupToken } : {}),
           deviceName: navigator.platform || 'Web Browser',
           platform: 'web',
-          clientName: 'KotoTV Web'
+          clientName: 'KotoTV Admin'
         }
       })
       if (!res.ok) throw new Error(await readErrorMessage(res, '管理者アカウントの作成に失敗しました'))
       return res.json()
     },
     onSuccess: () => {
+      clearUserScopedQueries(qc)
       void qc.invalidateQueries()
     }
   })
@@ -108,13 +128,14 @@ export function useLogin() {
           ...input,
           deviceName: navigator.platform || 'Web Browser',
           platform: 'web',
-          clientName: 'KotoTV Web'
+          clientName: 'KotoTV Admin'
         }
       })
       if (!res.ok) throw new Error(await readErrorMessage(res, 'ログインに失敗しました'))
       return res.json()
     },
     onSuccess: () => {
+      clearUserScopedQueries(qc)
       void qc.invalidateQueries()
     }
   })
@@ -124,23 +145,21 @@ export function useLogout() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: async () => {
-      await api.api.auth.logout.$post()
+      const res = await api.api.auth.logout.$post()
+      if (!res.ok) throw new Error(await readErrorMessage(res, 'サインアウトに失敗しました'))
     },
     onSuccess: () => {
-      // Playback positions and encode jobs are per-user: drop them so the next user never sees them.
-      // (Playback history lives under ['recordings', 'history'] and is removed with ['recordings'].)
-      qc.removeQueries({ queryKey: ['recordings'] })
-      qc.removeQueries({ queryKey: ['recording-history'] })
-      qc.removeQueries({ queryKey: ['encode-jobs'] })
+      // Per-user / admin-only data must never be visible to whoever signs in next.
+      clearUserScopedQueries(qc)
       void qc.invalidateQueries({ queryKey: ['auth'] })
-      void qc.invalidateQueries({ queryKey: ['users'] })
     }
   })
 }
 
-export function useSessions(enabled: boolean) {
+export function useSessions(enabled: boolean, userId: string | undefined) {
   return useQuery<{ sessions: UserSession[] }>({
-    queryKey: ['auth', 'sessions'],
+    // Scoped by account so a cached list can never be shown to a different user.
+    queryKey: ['auth', 'sessions', userId ?? 'anon'],
     enabled,
     queryFn: async () => {
       const res = await api.api.auth.sessions.$get()
@@ -226,6 +245,8 @@ export function useUpdateUser() {
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['users'] })
+      // Self edits (display name) must reach the top bar / account panel immediately.
+      void qc.invalidateQueries({ queryKey: ['auth', 'status'] })
     }
   })
 }

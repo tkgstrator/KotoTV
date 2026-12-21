@@ -29,7 +29,7 @@ const EnvSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(11575),
   DATABASE_URL: z.string().url(),
   MIRAKC_URL: z.string().url().default('http://mirakc:40772'),
-  HW_ACCEL_TYPE: z.enum(['nvenc', 'qsv', 'vaapi', 'none']).default('none'),
+  HW_ACCEL_TYPE: z.enum(['nvenc', 'qsv', 'vaapi', 'amf', 'none']).default('none'),
   /* Workspace-relative. Prod mounts this path as tmpfs via compose. */
   HLS_DIR: z.string().default('./data/hls'),
   /* Milliseconds of zero-viewer idle time before the FFmpeg process is killed. */
@@ -59,6 +59,10 @@ const EnvSchema = z.object({
   /* VAAPI render-node device path. Override when the kernel assigns a node
    * number other than renderD128 (e.g. renderD129 on multi-GPU hosts). */
   VAAPI_DEVICE: z.string().startsWith('/dev/dri/').default('/dev/dri/renderD128'),
+  /* Optional QSV render-node device path (Linux DRM node, e.g. /dev/dri/renderD128).
+   * When unset, auto-resolves renderD128 / first /dev/dri/renderD* on Linux,
+   * or omits child_device on non-Linux hosts so FFmpeg selects its default QSV device. */
+  QSV_DEVICE: z.string().startsWith('/dev/dri/').optional(),
   RECORDINGS_DIR: z.string().default('./data/recordings'),
   /* Minimum free space (MiB) required on the RECORDINGS_DIR filesystem before a recording may start.
    * 0 disables the check. */

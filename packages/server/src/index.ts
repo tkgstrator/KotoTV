@@ -10,6 +10,7 @@ import { startMirakcSseSubscriber, stopMirakcSseSubscriber } from '@server/servi
 import { registerLeaderStopHook, releaseRecordingManagerLock } from '@server/services/recording-lock'
 import { startRecordingManager, stopRecordingManager } from '@server/services/recording-manager'
 import { stopRuleMatcherScheduler } from '@server/services/rule-matcher'
+import { loadServerSettings } from '@server/services/server-settings'
 import { streamManager } from '@server/services/stream-manager'
 import { initWebhookNotifier, stopWebhookNotifier } from '@server/services/webhook-notifier'
 
@@ -60,6 +61,11 @@ try {
 // (phase2_design_final.md §5: encode recovery precedes the orphan HLS sweep).
 await recoverEncodeJobs().catch((err) => {
   logger.error({ err }, 'encode job recovery failed')
+})
+
+// Persisted server settings (e.g. encode concurrency) before the encode queue's first drain.
+await loadServerSettings().catch((err) => {
+  logger.warn({ err }, 'failed to load server settings; using env defaults')
 })
 
 // Sweeps HLS_DIR/<uuid> and RECORDINGS_DIR/.hls-chase/*.

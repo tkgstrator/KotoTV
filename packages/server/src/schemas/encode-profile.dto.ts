@@ -1,11 +1,12 @@
 import {
+  type RuleEncodeCodec,
   RuleEncodeCodecSchema,
   RuleEncodeQualitySchema,
   RuleEncodeTimingSchema
 } from '@server/schemas/recording-rule.dto'
 import { z } from 'zod'
 
-export const HwAccelTypeSchema = z.enum(['cpu', 'nvenc', 'vaapi'])
+export const HwAccelTypeSchema = z.enum(['cpu', 'nvenc', 'qsv', 'vaapi', 'amf'])
 export const RateControlSchema = z.enum(['cbr', 'vbr', 'cqp'])
 export const EncodeModeSchema = z.enum(['simple', 'advanced'])
 export const ResolutionSchema = z.enum(['hd1080', 'hd720', 'sd480'])
@@ -30,7 +31,15 @@ export const EncodeProfileSchema = z.object({
   updatedAt: z.string().datetime()
 })
 
-export const CreateEncodeProfileSchema = EncodeProfileSchema.omit({
+/** AMF has no VP9 encoder (`vp9_amf` does not exist in FFmpeg); every other combination is valid. */
+export function isSupportedEncoderCombo(hwAccel: z.infer<typeof HwAccelTypeSchema>, codec: RuleEncodeCodec): boolean {
+  return !(hwAccel === 'amf' && codec === 'vp9')
+}
+
+export const UNSUPPORTED_ENCODER_COMBO_MESSAGE = 'AMF hardware acceleration does not support VP9 codec'
+
+/* Plain ZodObject (no refinement) so .partial() / .omit() stay available for derived schemas. */
+const CreateEncodeProfileBaseSchema = EncodeProfileSchema.omit({
   id: true,
   createdAt: true,
   updatedAt: true
@@ -49,9 +58,18 @@ export const CreateEncodeProfileSchema = EncodeProfileSchema.omit({
   deleteOriginal: z.boolean().default(false)
 })
 
-export const UpdateEncodeProfileSchema = CreateEncodeProfileSchema.partial()
+export const CreateEncodeProfileSchema = CreateEncodeProfileBaseSchema.refine(
+  (d) => isSupportedEncoderCombo(d.hwAccel, d.codec),
+  { message: UNSUPPORTED_ENCODER_COMBO_MESSAGE, path: ['codec'] }
+)
 
-export const BenchmarkRequestSchema = CreateEncodeProfileSchema.omit({
+/* Partial bodies are re-validated against the stored row in the PATCH route. */
+export const UpdateEncodeProfileSchema = CreateEncodeProfileBaseSchema.partial().refine(
+  (d) => !(d.hwAccel === 'amf' && d.codec === 'vp9'),
+  { message: UNSUPPORTED_ENCODER_COMBO_MESSAGE, path: ['codec'] }
+)
+
+export const BenchmarkRequestSchema = CreateEncodeProfileBaseSchema.omit({
   name: true,
   isDefault: true,
   deleteOriginal: true

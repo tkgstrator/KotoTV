@@ -1,7 +1,7 @@
 {
-  "name": "KotoTV",
-  "short_name": "KotoTV",
-  "description": "自宅のチューナーで地デジ・BS・CSをどこからでも視聴",
+  "name": "KotoTV 管理コンソール",
+  "short_name": "KotoTV Admin",
+  "description": "KotoTV サーバー管理コンソール",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f5f5f7",

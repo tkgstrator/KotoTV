@@ -6,9 +6,14 @@ export type { HealthLogsResponse, HealthResponse }
 
 export type Subsystem = 'mirakc' | 'postgres' | 'ffmpeg' | 'tuners'
 
-export function useHealth() {
+/**
+ * `GET /api/health` is admin-only when auth is enforced; pass `enabled = false`
+ * for member sessions so the dashboard never fires a request that will 403.
+ */
+export function useHealth(enabled = true) {
   return useQuery<HealthResponse>({
     queryKey: ['health'],
+    enabled,
     queryFn: async () => {
       const res = await api.api.health.$get()
       if (!res.ok) throw new Error(`HTTP ${res.status}`)

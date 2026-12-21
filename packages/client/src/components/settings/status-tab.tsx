@@ -1,8 +1,10 @@
-import type * as React from 'react'
-import { HealthLogTail } from '@/components/settings/health-log-tail'
+import { FileText } from 'lucide-react'
+import * as React from 'react'
+import { HealthLogViewer, pickInitialSubsystem } from '@/components/settings/health-log-tail'
 import { fmtBytes, SectHead, type SubStatus } from '@/components/settings/settings-shared'
 import { StatusChip } from '@/components/shared/status-chip'
-import { useHealth } from '@/hooks/use-health'
+import { Button } from '@/components/ui/button'
+import { type Subsystem, useHealth } from '@/hooks/use-health'
 import { cn } from '@/lib/utils'
 
 // ─── Diag row ────────────────────────────────────────────────────────────────
@@ -13,38 +15,47 @@ interface DiagRowProps {
   detail: string
   sub?: string
   extra?: React.ReactNode
-  logTail?: React.ReactNode
+  onViewLogs?: () => void
 }
 
-function DiagRow({ status, name, detail, sub, extra, logTail }: DiagRowProps) {
+function DiagRow({ status, name, detail, sub, extra, onViewLogs }: DiagRowProps) {
   return (
+    // Status is carried by the chip plus a subtle full-border tint — no
+    // left-edge accent stripe.
     <div
       className={cn(
-        'overflow-hidden rounded-[4px] border border-border bg-card',
-        status === 'warn' && 'border-l-[3px] border-l-amber-500',
-        status === 'err' && 'border-l-[3px] border-l-destructive'
+        'overflow-hidden rounded-lg border border-border bg-card',
+        status === 'warn' && 'border-amber-500/40',
+        status === 'err' && 'border-destructive/40'
       )}
     >
       <div className='flex items-start'>
-        <div className='flex w-[52px] shrink-0 items-start justify-center border-r border-border/50 px-0 py-[9px]'>
+        <div className='flex w-[56px] shrink-0 items-start justify-center px-0 pt-[14px]'>
           <StatusChip variant={status} size='sm'>
             {status.toUpperCase()}
           </StatusChip>
         </div>
-        <div className='flex min-w-0 flex-1 flex-col gap-1 p-3'>
+        <div className='flex min-w-0 flex-1 flex-col gap-1 py-3 pr-4'>
           <div className='flex items-baseline justify-between gap-2'>
             <div className='min-w-0'>
               <p className='font-sans text-footnote font-bold uppercase tracking-[0.04em] text-muted-foreground'>
                 {name}
               </p>
-              <p className='font-sans text-subheadline text-foreground'>{detail}</p>
-              {sub && <p className='font-sans text-footnote text-muted-foreground'>{sub}</p>}
+              <p className='font-sans text-subheadline text-foreground tabular-nums'>{detail}</p>
+              {sub && <p className='font-sans text-footnote text-muted-foreground tabular-nums'>{sub}</p>}
               {extra}
             </div>
           </div>
         </div>
       </div>
-      {logTail}
+      {onViewLogs && (
+        <div className='flex justify-end px-2 pb-2'>
+          <Button variant='ghost' size='sm' onClick={onViewLogs} className='text-muted-foreground'>
+            <FileText className='size-3.5' aria-hidden='true' />
+            ログを見る
+          </Button>
+        </div>
+      )}
     </div>
   )
 }
@@ -73,11 +84,23 @@ export function primaryTunerModel(devices: { name: string; types: string[] }[]):
 // ─── Status tab ──────────────────────────────────────────────────────────────
 
 export function StatusTab() {
-  const { data, isError } = useHealth()
+  const { data, isError, isPending } = useHealth()
+  const [selected, setSelected] = React.useState<Subsystem | null>(null)
+  const viewerRef = React.useRef<HTMLDivElement>(null)
+  const showLogs = (s: Subsystem) => {
+    setSelected(s)
+    viewerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
+  if (isPending) {
+    return <div className='px-4 py-12 text-center font-sans text-body text-muted-foreground'>読み込み中…</div>
+  }
 
   if (isError || !data) {
     return (
-      <div className='py-8 text-center font-sans text-body text-muted-foreground'>ヘルスデータを取得できません</div>
+      <div className='px-4 py-12 text-center font-sans text-body text-muted-foreground'>
+        ヘルスデータを取得できません
+      </div>
     )
   }
 
@@ -85,34 +108,40 @@ export function StatusTab() {
     data.disk.breakdown.total > 0
       ? Math.round(((data.disk.breakdown.total - data.disk.breakdown.free) / data.disk.breakdown.total) * 100)
       : 0
+  const statuses = {
+    mirakc: data.mirakc.status,
+    ffmpeg: data.ffmpeg.status,
+    tuners: data.tuners.status,
+    postgres: data.postgres.status
+  }
   const tunerModel = primaryTunerModel(data.tuners.devices)
 
   return (
-    <div className='px-5 pb-10 font-sans max-[480px]:px-2.5'>
-      <SectHead>Streaming</SectHead>
-      <div className='grid grid-cols-1 items-start gap-2.5 lg:grid-cols-2 xl:grid-cols-3'>
+    <div className='mx-auto w-full max-w-[1360px] px-4 pb-10 font-sans sm:px-6'>
+      <SectHead>ストリーミング / チューナー</SectHead>
+      <div className='grid grid-cols-1 items-start gap-3 lg:grid-cols-2 xl:grid-cols-3'>
         <DiagRow
           status={data.mirakc.status}
           name='MIRAKC'
           detail={data.mirakc.detail}
-          logTail={<HealthLogTail subsystem='mirakc' status={data.mirakc.status} />}
+          onViewLogs={() => showLogs('mirakc')}
         />
         <DiagRow
           status={data.ffmpeg.status}
           name='FFMPEG'
           detail={data.ffmpeg.detail}
-          logTail={<HealthLogTail subsystem='ffmpeg' status={data.ffmpeg.status} />}
+          onViewLogs={() => showLogs('ffmpeg')}
         />
         <DiagRow
           status={data.tuners.status}
           name='TUNERS'
           detail={tunerModel ? `${tunerModel} · ${data.tuners.detail}` : data.tuners.detail}
-          logTail={<HealthLogTail subsystem='tuners' status={data.tuners.status} />}
+          onViewLogs={() => showLogs('tuners')}
         />
       </div>
 
-      <SectHead>System</SectHead>
-      <div className='grid grid-cols-1 items-start gap-2.5 lg:grid-cols-2'>
+      <SectHead>システム</SectHead>
+      <div className='grid grid-cols-1 items-start gap-3 lg:grid-cols-2 xl:grid-cols-3'>
         <DiagRow
           status={data.disk.status}
           name='DISK'
@@ -120,7 +149,7 @@ export function StatusTab() {
           sub={`recordings ${fmtBytes(data.disk.breakdown.recordings)} · hls tmp ${fmtBytes(data.disk.breakdown.hlsTmpfs)}`}
           extra={
             <div className='mt-1.5 w-full max-w-[220px]'>
-              <div className='h-[3px] overflow-hidden rounded-[1px] bg-muted'>
+              <div className='h-[3px] overflow-hidden rounded-full bg-muted'>
                 <div
                   className={cn('h-full', data.disk.status === 'ok' ? 'bg-success' : 'bg-amber-500')}
                   style={{ width: `${diskPct}%` }}
@@ -131,16 +160,23 @@ export function StatusTab() {
               )}
             </div>
           }
-          logTail={null}
         />
         <DiagRow
           status={data.postgres.status}
           name='POSTGRES'
           detail={data.postgres.detail}
-          logTail={<HealthLogTail subsystem='postgres' status={data.postgres.status} />}
+          onViewLogs={() => showLogs('postgres')}
         />
-        <DiagRow status='ok' name='RUNTIME' detail={`${data.runtime.name} ${data.runtime.version}`} logTail={null} />
+        <DiagRow status='ok' name='RUNTIME' detail={`${data.runtime.name} ${data.runtime.version}`} />
       </div>
+
+      <SectHead>診断ログ</SectHead>
+      <HealthLogViewer
+        ref={viewerRef}
+        subsystem={selected ?? pickInitialSubsystem(statuses)}
+        onSubsystemChange={setSelected}
+        statuses={statuses}
+      />
     </div>
   )
 }

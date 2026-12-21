@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import {
   buildEncodeJobArgs,
   ENCODE_TEMP_OUTPUT_RE,
@@ -14,7 +14,11 @@ import {
   thumbnailPathFor,
   validateEncodedOutput
 } from '@server/lib/ffmpeg-encode'
-import { _resetVaapiDeviceCacheForTests } from '@server/lib/ffmpeg-video'
+import {
+  _resetQsvDeviceCacheForTests,
+  _resetVaapiDeviceCacheForTests,
+  resolveQsvDevice
+} from '@server/lib/ffmpeg-video'
 
 const PROFILE: EncodeProfileLike = {
   mode: 'advanced',
@@ -141,6 +145,99 @@ describe('buildEncodeJobArgs', () => {
     expect(after(a, '-vf')).toBe('yadif=0:-1:0,format=nv12,hwupload,scale_vaapi=w=1920:h=1080')
     expect(a.filter((x) => x === '-vf').length).toBe(1)
     expect(after(a, '-c:v')).toBe('hevc_vaapi')
+  })
+})
+
+describe('buildEncodeJobArgs: Intel QSV', () => {
+  const UPLOAD = 'format=nv12,hwupload=extra_hw_frames=64'
+  beforeEach(() => {
+    _resetQsvDeviceCacheForTests()
+    resolveQsvDevice({ existsSync: () => false, readdirSync: () => ['card0', 'renderD128'] })
+  })
+  afterEach(() => _resetQsvDeviceCacheForTests())
+
+  test('AVC/HEVC: QSV device init before -i, software decode, medium preset, keep resolution', () => {
+    const a = args({ hwAccel: 'qsv' })
+    expect(after(a, '-init_hw_device')).toBe('qsv=hw,child_device=/dev/dri/renderD128')
+    expect(after(a, '-filter_hw_device')).toBe('hw')
+    expect(a.indexOf('-init_hw_device')).toBeLessThan(a.indexOf('-i'))
+    expect(a).not.toContain('-hwaccel')
+    expect(after(a, '-vf')).toBe(`yadif=0:-1:0,${UPLOAD}`)
+    expect(after(a, '-c:v')).toBe('h264_qsv')
+    expect(after(a, '-preset')).toBe('medium')
+    expect(a).not.toContain('-s')
+    const hevc = args({ hwAccel: 'qsv', codec: 'hevc' })
+    expect(after(hevc, '-c:v')).toBe('hevc_qsv')
+    expect(after(hevc, '-tag:v')).toBe('hvc1')
+  })
+
+  test('resize scales in software before hwupload', () => {
+    const a = args({ hwAccel: 'qsv', keepOriginalResolution: false, resolution: 'hd720' })
+    expect(after(a, '-vf')).toBe(`yadif=0:-1:0,scale=1280:720:flags=bicubic,${UPLOAD}`)
+  })
+
+  test('VP9 uses native vp9_qsv with low-power VDENC (no -bf / -tag:v)', () => {
+    const a = args({ hwAccel: 'qsv', codec: 'vp9' })
+    expect(after(a, '-c:v')).toBe('vp9_qsv')
+    expect(after(a, '-low_power')).toBe('1')
+    expect(after(a, '-preset')).toBe('medium')
+    expect(after(a, '-vf')).toBe(`yadif=0:-1:0,${UPLOAD}`)
+    expect(a.indexOf('-init_hw_device')).toBeLessThan(a.indexOf('-i'))
+    expect(a).not.toContain('libvpx-vp9')
+    expect(a).not.toContain('-tag:v')
+    const resized = args({ hwAccel: 'qsv', codec: 'vp9', keepOriginalResolution: false, resolution: 'sd480' })
+    expect(after(resized, '-vf')).toBe(`yadif=0:-1:0,scale=854:480:flags=bicubic,${UPLOAD}`)
+  })
+
+  test('CQP maps to -global_quality, clamping 0 to 1 (0 disables ICQ)', () => {
+    expect(after(args({ hwAccel: 'qsv', rateControl: 'cqp', qpValue: 22 }), '-global_quality')).toBe('22')
+    expect(after(args({ hwAccel: 'qsv', rateControl: 'cqp', qpValue: 0 }), '-global_quality')).toBe('1')
+  })
+})
+
+describe('buildEncodeJobArgs: AMD AMF', () => {
+  test('AVC/HEVC: no device init, nv12 system-memory input, balanced quality, keep resolution', () => {
+    const a = args({ hwAccel: 'amf' })
+    expect(a).not.toContain('-hwaccel')
+    expect(a).not.toContain('-init_hw_device')
+    expect(after(a, '-vf')).toBe('yadif=0:-1:0')
+    expect(after(a, '-pix_fmt')).toBe('nv12')
+    expect(after(a, '-c:v')).toBe('h264_amf')
+    expect(after(a, '-quality')).toBe('balanced')
+    expect(a).not.toContain('-s')
+    const hevc = args({ hwAccel: 'amf', codec: 'hevc' })
+    expect(after(hevc, '-c:v')).toBe('hevc_amf')
+    expect(after(hevc, '-tag:v')).toBe('hvc1')
+  })
+
+  test('resize scales in software', () => {
+    const a = args({ hwAccel: 'amf', keepOriginalResolution: false, resolution: 'hd720' })
+    expect(after(a, '-vf')).toBe('yadif=0:-1:0,scale=1280:720:flags=bicubic')
+  })
+
+  test('CQP: -qp_b only on h264_amf (hevc_amf has no qp_b option)', () => {
+    const avc = args({ hwAccel: 'amf', rateControl: 'cqp', qpValue: 24 })
+    expect(after(avc, '-rc')).toBe('cqp')
+    expect(after(avc, '-qp_i')).toBe('24')
+    expect(after(avc, '-qp_p')).toBe('24')
+    expect(after(avc, '-qp_b')).toBe('24')
+    const hevc = args({ hwAccel: 'amf', codec: 'hevc', rateControl: 'cqp', qpValue: 24 })
+    expect(after(hevc, '-qp_i')).toBe('24')
+    expect(hevc).not.toContain('-qp_b')
+  })
+
+  test('CBR (no -minrate:v) and peak-constrained VBR', () => {
+    const cbr = args({ hwAccel: 'amf', rateControl: 'cbr', bitrateKbps: 5000 })
+    expect(after(cbr, '-rc')).toBe('cbr')
+    expect(after(cbr, '-maxrate:v')).toBe('5000k')
+    expect(cbr).not.toContain('-minrate:v')
+    const vbr = args({ hwAccel: 'amf', rateControl: 'vbr', bitrateKbps: 4000 })
+    expect(after(vbr, '-rc')).toBe('vbr_peak')
+    expect(after(vbr, '-maxrate:v')).toBe('6000k')
+  })
+
+  test('VP9 is rejected (vp9_amf does not exist)', () => {
+    expect(() => args({ hwAccel: 'amf', codec: 'vp9' })).toThrow('unsupported_encoder')
   })
 })
 

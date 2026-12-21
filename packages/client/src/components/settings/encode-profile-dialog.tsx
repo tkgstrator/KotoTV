@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { Field, QUALITY_OPTIONS } from '@/components/settings/encode-profile-fields'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -13,20 +14,25 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { useBenchmarkEncodeProfile } from '@/hooks/use-encode-profiles'
 import {
-  CODEC_VALUES,
-  HW_LABELS,
+  HW_ACCEL_OPTIONS,
+  HW_NOTES,
+  isBenchmarkSupportedForCodec,
+  isCodecSupportedForHwAccel,
   type ProfileDraft,
-  QUALITY_LABELS,
   QUALITY_PRESETS,
-  RATE_LABELS,
   RESOLUTION_LABELS,
+  rateControlLabel,
   TIMING_LABELS,
   TOGGLE_ON_CLS,
-  toBenchmarkRequest
+  toBenchmarkRequest,
+  visibleCodecsForDraft,
+  withHwAccel
 } from '@/lib/encode-profile-options'
 import { cn } from '@/lib/utils'
 import type {
@@ -60,37 +66,50 @@ export function ProfileDialog({
 }) {
   const [draft, setDraft] = useState<ProfileDraft>(initial)
   const [pendingBenchResult, setPendingBenchResult] = useState<BenchmarkResponse | null>(null)
+  const [codecAutoSwitched, setCodecAutoSwitched] = useState(false)
   const benchmark = useBenchmarkEncodeProfile()
 
-  // Reset the draft every time the dialog opens (or targets another profile), however it was opened:
-  // the create dialog stays mounted, so a previous `deleteOriginal: true` must never leak into the next one.
+  // Reset the draft whenever the dialog opens or retargets (the create dialog stays mounted).
   const sessionKey = `${open ? 'open' : 'closed'}:${existingProfileId ?? 'new'}`
   const [seenSessionKey, setSeenSessionKey] = useState(sessionKey)
   if (sessionKey !== seenSessionKey) {
     setSeenSessionKey(sessionKey)
-    if (open) {
-      setDraft(initial)
-      setPendingBenchResult(null)
-    }
+    if (open) resetDraft()
   }
 
+  function resetDraft() {
+    setDraft(initial)
+    setPendingBenchResult(null)
+    setCodecAutoSwitched(false)
+  }
+
+  // Fences async saves: bumped on every session change/unmount so stale benchmark results are dropped.
+  const sessionRef = useRef(0)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionKey re-runs the effect to fence sessions
+  useEffect(() => () => void sessionRef.current++, [sessionKey])
+
+  const busy = benchmark.isPending || isPending
+
   function handleOpenChange(v: boolean) {
-    if (v) {
-      setDraft(initial)
-      setPendingBenchResult(null)
-    }
+    if (!v && busy) return
+    if (v) resetDraft()
     onOpenChange(v)
   }
 
   async function handleSave() {
+    const session = sessionRef.current
     try {
-      const res = await benchmark.mutateAsync(toBenchmarkRequest(draft, existingProfileId))
-      if (res.ok) {
+      const res = isBenchmarkSupportedForCodec(draft.codec)
+        ? await benchmark.mutateAsync(toBenchmarkRequest(draft, existingProfileId))
+        : null
+      if (session !== sessionRef.current) return
+      if (!res || res.ok) {
         onSubmit(draft)
       } else {
         setPendingBenchResult(res)
       }
     } catch (err) {
+      if (session !== sessionRef.current) return
       setPendingBenchResult({
         ok: false,
         fps: 0,
@@ -105,57 +124,91 @@ export function ProfileDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={handleOpenChange}>
-        <DialogContent className='sm:max-w-[600px]'>
+        <DialogContent
+          className='max-h-[85vh] overflow-y-auto sm:max-w-[560px]'
+          onInteractOutside={(e) => busy && e.preventDefault()}
+          onEscapeKeyDown={(e) => busy && e.preventDefault()}
+        >
           <DialogHeader>
             <DialogTitle>{title}</DialogTitle>
           </DialogHeader>
-          <div className='flex flex-col gap-4'>
-            <div className='flex flex-col gap-1.5'>
-              <Label className='text-footnote font-semibold text-muted-foreground'>プロファイル名</Label>
+          <fieldset disabled={busy} className='m-0 flex min-w-0 flex-col gap-5 border-0 p-0'>
+            <Field label='プロファイル名'>
               <Input
                 value={draft.name}
                 onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
                 placeholder='例: HEVC 省容量'
-                className='h-9 text-body'
                 autoFocus
               />
-            </div>
-            <div className='grid grid-cols-2 items-start gap-4'>
-              <div className='flex flex-col gap-1.5'>
-                <Label className='text-footnote font-semibold text-muted-foreground'>コーデック</Label>
-                <ToggleGroup
-                  type='single'
-                  variant='outline'
-                  value={draft.codec}
-                  onValueChange={(v) => v && setDraft((d) => ({ ...d, codec: v as EncodeCodec }))}
-                  className='gap-1'
-                >
-                  {CODEC_VALUES.map((c) => (
-                    <ToggleGroupItem key={c} value={c} className={cn('h-9 px-3 text-body uppercase', TOGGLE_ON_CLS)}>
-                      {c}
-                    </ToggleGroupItem>
-                  ))}
-                </ToggleGroup>
-              </div>
-              <div className='flex flex-col gap-1.5'>
-                <div className='flex items-center justify-between gap-2'>
-                  <Label className='text-footnote font-semibold text-muted-foreground'>プリセット</Label>
-                  <ToggleGroup
-                    type='single'
-                    variant='outline'
-                    value={draft.mode}
-                    onValueChange={(v) => v && setDraft((d) => ({ ...d, mode: v as EncodeMode }))}
-                    className='gap-1'
+            </Field>
+
+            <div className='flex flex-col gap-2'>
+              <div className='grid grid-cols-1 gap-4 sm:grid-cols-2'>
+                <Field label='ハードウェア支援'>
+                  <Select
+                    value={draft.hwAccel}
+                    onValueChange={(v) => {
+                      const { draft: next, codecAutoSwitched: switched } = withHwAccel(draft, v as HwAccelType)
+                      setDraft(next)
+                      setCodecAutoSwitched(switched)
+                    }}
                   >
-                    <ToggleGroupItem value='simple' className={cn('h-8 px-3 text-footnote', TOGGLE_ON_CLS)}>
-                      シンプル
-                    </ToggleGroupItem>
-                    <ToggleGroupItem value='advanced' className={cn('h-8 px-3 text-footnote', TOGGLE_ON_CLS)}>
-                      詳細
-                    </ToggleGroupItem>
-                  </ToggleGroup>
-                </div>
-                {draft.mode === 'simple' ? (
+                    <SelectTrigger className='w-full'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {HW_ACCEL_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field label='コーデック'>
+                  <Select
+                    value={draft.codec}
+                    onValueChange={(v) => {
+                      if (!isCodecSupportedForHwAccel(v as EncodeCodec, draft.hwAccel)) return
+                      setCodecAutoSwitched(false)
+                      setDraft((d) => ({ ...d, codec: v as EncodeCodec }))
+                    }}
+                  >
+                    <SelectTrigger className='w-full font-mono uppercase'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {visibleCodecsForDraft(draft.codec).map((c) => (
+                        <SelectItem
+                          key={c}
+                          value={c}
+                          disabled={!isCodecSupportedForHwAccel(c, draft.hwAccel)}
+                          className='font-mono uppercase'
+                        >
+                          {c}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+              </div>
+              {HW_NOTES[draft.hwAccel] && (
+                <p className='text-footnote text-muted-foreground'>{HW_NOTES[draft.hwAccel]}</p>
+              )}
+              {codecAutoSwitched && (
+                <p className='text-footnote text-amber-600 dark:text-amber-400'>
+                  VP9 は選択したハードウェア支援に非対応のため AVC に切り替えました
+                </p>
+              )}
+            </div>
+
+            <Field label='画質設定'>
+              <Tabs value={draft.mode} onValueChange={(v) => setDraft((d) => ({ ...d, mode: v as EncodeMode }))}>
+                <TabsList className='w-full'>
+                  <TabsTrigger value='simple'>シンプル</TabsTrigger>
+                  <TabsTrigger value='advanced'>詳細</TabsTrigger>
+                </TabsList>
+                <TabsContent value='simple' className='pt-2'>
                   <ToggleGroup
                     type='single'
                     variant='outline'
@@ -163,138 +216,121 @@ export function ProfileDialog({
                     onValueChange={(v) => {
                       if (!v) return
                       const quality = v as EncodeQuality
-                      const preset = QUALITY_PRESETS[quality]
-                      setDraft((d) => ({ ...d, quality, ...preset }))
+                      setDraft((d) => ({ ...d, quality, ...QUALITY_PRESETS[quality] }))
                     }}
-                    className='gap-1'
+                    className='w-full'
                   >
-                    {(['high', 'medium', 'low'] as const).map((q) => (
-                      <ToggleGroupItem key={q} value={q} className={cn('h-9 px-3 text-body', TOGGLE_ON_CLS)}>
-                        {QUALITY_LABELS[q]}
+                    {QUALITY_OPTIONS.map(([q, label]) => (
+                      <ToggleGroupItem key={q} value={q} className={cn('h-9 flex-1', TOGGLE_ON_CLS)}>
+                        {label}
                       </ToggleGroupItem>
                     ))}
                   </ToggleGroup>
-                ) : (
-                  <div className='flex flex-col gap-2.5 rounded-md border border-border bg-card/40 px-3 py-2.5'>
-                    <div className='flex flex-col gap-1'>
-                      <Label className='text-footnote font-semibold text-muted-foreground'>レートコントロール</Label>
-                      <ToggleGroup
-                        type='single'
-                        variant='outline'
-                        value={draft.rateControl}
-                        onValueChange={(v) => v && setDraft((d) => ({ ...d, rateControl: v as RateControl }))}
-                        className='gap-1'
-                      >
+                </TabsContent>
+                <TabsContent value='advanced' className='grid grid-cols-1 gap-4 pt-2 sm:grid-cols-2'>
+                  <Field label='レートコントロール'>
+                    <Select
+                      value={draft.rateControl}
+                      onValueChange={(v) => setDraft((d) => ({ ...d, rateControl: v as RateControl }))}
+                    >
+                      <SelectTrigger className='w-full'>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
                         {(['cbr', 'vbr', 'cqp'] as const).map((r) => (
-                          <ToggleGroupItem
-                            key={r}
-                            value={r}
-                            className={cn('h-9 px-3 text-body uppercase', TOGGLE_ON_CLS)}
-                          >
-                            {RATE_LABELS[r]}
-                          </ToggleGroupItem>
+                          <SelectItem key={r} value={r}>
+                            {rateControlLabel(draft.hwAccel, r)}
+                          </SelectItem>
                         ))}
-                      </ToggleGroup>
-                    </div>
-                    {draft.rateControl === 'cqp' ? (
-                      <div className='flex flex-col gap-1'>
-                        <Label className='text-footnote font-semibold text-muted-foreground'>QP 値</Label>
-                        <div className='flex items-center gap-1.5'>
-                          <Input
-                            type='number'
-                            min={0}
-                            max={51}
-                            value={draft.qpValue}
-                            onChange={(e) => setDraft((d) => ({ ...d, qpValue: Number(e.target.value) }))}
-                            className='h-9 w-24 tabular-nums text-body'
-                          />
-                          <span className='text-caption2 text-muted-foreground'>(0=最高〜51=最低)</span>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className='flex flex-col gap-1'>
-                        <Label className='text-footnote font-semibold text-muted-foreground'>ビットレート</Label>
-                        <div className='flex items-center gap-1.5'>
-                          <Input
-                            type='number'
-                            min={500}
-                            max={80000}
-                            step={100}
-                            value={draft.bitrateKbps}
-                            onChange={(e) => setDraft((d) => ({ ...d, bitrateKbps: Number(e.target.value) }))}
-                            className='h-9 w-28 tabular-nums text-body'
-                          />
-                          <span className='text-footnote text-muted-foreground'>kbps</span>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-            <div className='flex flex-col gap-1.5'>
-              <div className='flex items-center justify-between gap-2'>
-                <Label className='text-footnote font-semibold text-muted-foreground'>解像度</Label>
-                <div className='flex items-center gap-2'>
-                  <span className='text-footnote text-muted-foreground'>オリジナルを維持</span>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                  {draft.rateControl === 'cqp' ? (
+                    <Field label='QP / ICQ 値 (0=最高〜51=最低)'>
+                      <Input
+                        type='number'
+                        min={0}
+                        max={51}
+                        value={draft.qpValue}
+                        onChange={(e) => setDraft((d) => ({ ...d, qpValue: Number(e.target.value) }))}
+                        className='tabular-nums'
+                      />
+                    </Field>
+                  ) : (
+                    <Field label='ビットレート kbps'>
+                      <Input
+                        type='number'
+                        min={500}
+                        max={80000}
+                        step={100}
+                        value={draft.bitrateKbps}
+                        onChange={(e) => setDraft((d) => ({ ...d, bitrateKbps: Number(e.target.value) }))}
+                        className='tabular-nums'
+                      />
+                    </Field>
+                  )}
+                </TabsContent>
+              </Tabs>
+            </Field>
+
+            <div className='grid grid-cols-1 gap-4 sm:grid-cols-2'>
+              <Field label='解像度'>
+                <div className='flex items-center justify-between gap-3 rounded-md py-1'>
+                  <Label htmlFor='profile-keep-res' className='cursor-pointer text-body font-normal'>
+                    元の解像度を維持
+                  </Label>
                   <Switch
-                    aria-label='オリジナルの解像度を維持'
+                    id='profile-keep-res'
                     checked={draft.keepOriginalResolution}
                     onCheckedChange={(v) => setDraft((d) => ({ ...d, keepOriginalResolution: v }))}
                   />
                 </div>
-              </div>
-              {!draft.keepOriginalResolution && (
-                <ToggleGroup
-                  type='single'
-                  variant='outline'
-                  value={draft.resolution}
-                  onValueChange={(v) => v && setDraft((d) => ({ ...d, resolution: v as Resolution }))}
-                  className='gap-1'
+                {!draft.keepOriginalResolution && (
+                  <Select
+                    value={draft.resolution}
+                    onValueChange={(v) => setDraft((d) => ({ ...d, resolution: v as Resolution }))}
+                  >
+                    <SelectTrigger className='w-full'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {(['hd1080', 'hd720', 'sd480'] as const).map((r) => (
+                        <SelectItem key={r} value={r}>
+                          {RESOLUTION_LABELS[r]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              </Field>
+              <Field label='実行タイミング'>
+                <Select
+                  value={draft.timing}
+                  onValueChange={(v) => setDraft((d) => ({ ...d, timing: v as EncodeTiming }))}
                 >
-                  {(['hd1080', 'hd720', 'sd480'] as const).map((r) => (
-                    <ToggleGroupItem key={r} value={r} className={cn('h-9 px-3 text-body', TOGGLE_ON_CLS)}>
-                      {RESOLUTION_LABELS[r]}
-                    </ToggleGroupItem>
-                  ))}
-                </ToggleGroup>
-              )}
+                  <SelectTrigger className='w-full'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {(['immediate', 'idle'] as const).map((t) => (
+                      <SelectItem key={t} value={t}>
+                        {TIMING_LABELS[t]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
             </div>
-            <div className='flex flex-col gap-1.5'>
-              <Label className='text-footnote font-semibold text-muted-foreground'>タイミング</Label>
-              <ToggleGroup
-                type='single'
-                variant='outline'
-                value={draft.timing}
-                onValueChange={(v) => v && setDraft((d) => ({ ...d, timing: v as EncodeTiming }))}
-                className='gap-1'
-              >
-                {(['immediate', 'idle'] as const).map((t) => (
-                  <ToggleGroupItem key={t} value={t} className={cn('h-9 px-3 text-body', TOGGLE_ON_CLS)}>
-                    {TIMING_LABELS[t]}
-                  </ToggleGroupItem>
-                ))}
-              </ToggleGroup>
-            </div>
-            <div className='flex flex-col gap-1.5'>
-              <Label className='text-footnote font-semibold text-muted-foreground'>ハードウェア支援</Label>
-              <ToggleGroup
-                type='single'
-                variant='outline'
-                value={draft.hwAccel}
-                onValueChange={(v) => v && setDraft((d) => ({ ...d, hwAccel: v as HwAccelType }))}
-                className='gap-1'
-              >
-                {(['cpu', 'nvenc', 'vaapi'] as const).map((h) => (
-                  <ToggleGroupItem key={h} value={h} className={cn('h-9 px-3 text-body', TOGGLE_ON_CLS)}>
-                    {HW_LABELS[h]}
-                  </ToggleGroupItem>
-                ))}
-              </ToggleGroup>
-            </div>
+
             <div className='flex items-center justify-between gap-3'>
-              <Label className='cursor-pointer text-body text-foreground'>このプロファイルを既定にする</Label>
-              <Switch checked={draft.isDefault} onCheckedChange={(v) => setDraft((d) => ({ ...d, isDefault: v }))} />
+              <Label htmlFor='profile-is-default' className='cursor-pointer text-body text-foreground'>
+                このプロファイルを既定にする
+              </Label>
+              <Switch
+                id='profile-is-default'
+                checked={draft.isDefault}
+                onCheckedChange={(v) => setDraft((d) => ({ ...d, isDefault: v }))}
+              />
             </div>
             <div className='flex flex-col gap-1'>
               <div className='flex items-center justify-between gap-3'>
@@ -313,12 +349,12 @@ export function ProfileDialog({
                 </p>
               )}
             </div>
-          </div>
+          </fieldset>
           <DialogFooter>
-            <Button variant='outline' onClick={() => onOpenChange(false)}>
+            <Button variant='outline' disabled={busy} onClick={() => onOpenChange(false)}>
               キャンセル
             </Button>
-            <Button onClick={handleSave} disabled={benchmark.isPending || isPending || draft.name.trim().length === 0}>
+            <Button onClick={handleSave} disabled={busy || draft.name.trim().length === 0}>
               {buttonLabel}
             </Button>
           </DialogFooter>

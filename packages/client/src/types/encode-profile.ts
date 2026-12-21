@@ -1,6 +1,6 @@
 import type { EncodeCodec, EncodeQuality, EncodeTiming } from '@/types/recording-rule'
 
-export type HwAccelType = 'cpu' | 'nvenc' | 'vaapi'
+export type HwAccelType = 'cpu' | 'nvenc' | 'qsv' | 'vaapi' | 'amf'
 export type RateControl = 'cbr' | 'vbr' | 'cqp'
 export type EncodeMode = 'simple' | 'advanced'
 export type Resolution = 'hd1080' | 'hd720' | 'sd480'
