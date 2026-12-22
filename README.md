@@ -152,6 +152,8 @@ docker compose up -d
 
 メンバーがメールの 6 桁コードでログインできるようにする場合は、[メール OTP ログインの設定](docs/email-otp.md) を参照してください（既定では無効）。
 
+Cloudflare Access の認証でブラウザからログインできるようにする場合は、[Cloudflare Access ログインの設定](docs/access-login.md) を参照してください（既定では無効）。
+
 ---
 
 ## 開発者向け

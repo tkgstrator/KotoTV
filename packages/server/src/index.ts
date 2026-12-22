@@ -11,6 +11,7 @@ import { registerLeaderStopHook, releaseRecordingManagerLock } from '@server/ser
 import { startRecordingManager, stopRecordingManager } from '@server/services/recording-manager'
 import { stopRuleMatcherScheduler } from '@server/services/rule-matcher'
 import { loadServerSettings } from '@server/services/server-settings'
+import { startSignInCleanup, stopSignInCleanup } from '@server/services/sign-in-cleanup'
 import { streamManager } from '@server/services/stream-manager'
 import { initWebhookNotifier, stopWebhookNotifier } from '@server/services/webhook-notifier'
 
@@ -97,6 +98,7 @@ startEpgSyncScheduler()
 // Real-time mirakc /events subscriber (skipped when mocked/disabled) and the post-recording encode queue.
 startMirakcSseSubscriber()
 startEncodeQueue()
+startSignInCleanup()
 
 let shuttingDown = false
 
@@ -118,6 +120,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
     process.exit(1)
   }, 15_000)
   hardTimeout.unref()
+  stopSignInCleanup()
 
   // Phase 1: drain every leader subsystem (in-flight syncs / encodes / recordings) AND every stream
   // session (FFmpeg writers into RECORDINGS_DIR/.hls-cache + .hls-chase; admission closes first) WHILE

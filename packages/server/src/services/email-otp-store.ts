@@ -1,9 +1,19 @@
 // Transactions behind email OTP sign-in. Each one locks the user row before touching that user's
 // challenges, limits or sessions. updateUserAtomic takes the same lock first, so an account change and
-// a sign-in never interleave.
+// a sign-in never interleave. With `allowSignup` an address may have no user row to lock, so the
+// transaction starts with the advisory lock that all account changes share.
 
 import type { EmailOtpLimit, Prisma } from '@server/generated/prisma/client'
+import { logger as rootLogger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
+import {
+  ACCOUNT_TX_OPTIONS,
+  hasActiveAdmin,
+  LIMIT_WINDOW_MS,
+  lockAccounts,
+  resolveVerifiedMember,
+  signupUsage
+} from '@server/services/account-tx'
 import type { UserRecord, UserSessionRecord } from '@server/services/auth-store'
 
 export const RESEND_COOLDOWN_SEC = 60
@@ -12,9 +22,13 @@ export const MAX_ACTIVE_CHALLENGES = 3
 /** Per user and per LIMIT_WINDOW_MS, across all challenges. */
 export const MAX_SENDS_PER_WINDOW = 10
 export const MAX_FAILURES_PER_WINDOW = 20
-export const LIMIT_WINDOW_MS = 24 * 60 * 60 * 1000
+/**
+ * Codes sent to addresses without an account per LIMIT_WINDOW_MS, over the whole server. Members are not
+ * counted, so exhausting it stops signups but never keeps the family from signing in.
+ */
+export const MAX_SIGNUP_SENDS_PER_WINDOW = 50
 
-const TX_OPTIONS = { maxWait: 5_000, timeout: 10_000 }
+const logger = rootLogger.child({ module: 'email-otp' })
 
 interface Device {
   deviceName: string
@@ -22,9 +36,9 @@ interface Device {
   clientName: string
 }
 
-/** The account a code is bound to. */
+/** What a code is bound to. `userId` is null while the address has no account. */
 export interface OtpSubject {
-  userId: string
+  userId: string | null
   email: string
 }
 
@@ -47,22 +61,68 @@ async function lockUser(tx: Prisma.TransactionClient, id: string): Promise<UserR
   return tx.user.findUnique({ where: { id } })
 }
 
-/**
- * Record a new challenge and reserve one send. Returns the stored address to send to, or null when no
- * mail may go out: unknown or ineligible account, resend cooldown, or an exhausted limit.
- */
-export async function createChallenge(input: {
+interface NewChallenge {
   email: string
   challengeHash: string
   device: Device
   requestedAt: Date
   expiresAt: Date
   hashCode: (subject: OtpSubject) => string
-}): Promise<OtpSubject | null> {
+}
+
+async function createSignupChallenge(tx: Prisma.TransactionClient, input: NewChallenge): Promise<OtpSubject | null> {
+  const { email, requestedAt } = input
+  if (!(await hasActiveAdmin(tx))) return null
+
+  const { sends, failures: failed, lastSentAt } = await signupUsage(tx, email, requestedAt)
+  if (lastSentAt && requestedAt.getTime() - lastSentAt.getTime() < RESEND_COOLDOWN_SEC * 1000) return null
+  if (sends >= MAX_SENDS_PER_WINDOW || failed >= MAX_FAILURES_PER_WINDOW) return null
+  const total = await tx.emailOtpSignup.count({
+    where: { createdAt: { gt: new Date(requestedAt.getTime() - LIMIT_WINDOW_MS) } }
+  })
+  if (total >= MAX_SIGNUP_SENDS_PER_WINDOW) {
+    logger.warn({ limit: MAX_SIGNUP_SENDS_PER_WINDOW }, 'signup code not sent: daily server-wide limit reached')
+    return null
+  }
+
+  const active = { email, expiresAt: { gt: requestedAt } }
+  const keep = await tx.emailOtpSignup.findMany({
+    where: active,
+    orderBy: { createdAt: 'desc' },
+    take: MAX_ACTIVE_CHALLENGES - 1,
+    select: { id: true }
+  })
+  await tx.emailOtpSignup.updateMany({
+    where: { ...active, id: { notIn: keep.map((row) => row.id) } },
+    data: { expiresAt: requestedAt }
+  })
+
+  const subject = { userId: null, email }
+  await tx.emailOtpSignup.create({
+    data: {
+      challengeHash: input.challengeHash,
+      email,
+      codeHash: input.hashCode(subject),
+      ...input.device,
+      expiresAt: input.expiresAt,
+      // The cooldown and the limits compare against request times.
+      createdAt: requestedAt
+    }
+  })
+  return subject
+}
+
+/**
+ * Record a new challenge and reserve one send. Returns the stored address to send to, or null when no
+ * mail may go out: ineligible account, unknown address without `allowSignup`, resend cooldown, or an
+ * exhausted limit.
+ */
+export async function createChallenge(input: NewChallenge & { allowSignup: boolean }): Promise<OtpSubject | null> {
   const { requestedAt } = input
   return prisma.$transaction(async (tx) => {
+    if (input.allowSignup) await lockAccounts(tx)
     const found = await tx.user.findUnique({ where: { email: input.email }, select: { id: true } })
-    if (!found) return null
+    if (!found) return input.allowSignup ? createSignupChallenge(tx, input) : null
     const user = await lockUser(tx, found.id)
     if (!isEligible(user) || user.email !== input.email) return null
 
@@ -101,22 +161,49 @@ export async function createChallenge(input: {
       }
     })
     return subject
-  }, TX_OPTIONS)
+  }, ACCOUNT_TX_OPTIONS)
+}
+
+interface Redemption {
+  challengeHash: string
+  matches: (subject: OtpSubject, codeHash: string) => boolean
+  session: { tokenHash: string; expiresAt: Date }
+}
+
+type Redeemed = { user: UserRecord; session: UserSessionRecord } | null
+
+async function redeemSignup(tx: Prisma.TransactionClient, input: Redemption): Promise<Redeemed> {
+  const where = { challengeHash: input.challengeHash }
+  const signup = await tx.emailOtpSignup.findUnique({ where })
+  const now = new Date()
+  if (!signup || signup.expiresAt <= now || signup.attempts >= MAX_ATTEMPTS_PER_CODE) return null
+  const { email, deviceName, platform, clientName } = signup
+  if ((await signupUsage(tx, email, now)).failures >= MAX_FAILURES_PER_WINDOW) return null
+
+  if (!input.matches({ userId: null, email }, signup.codeHash)) {
+    await tx.emailOtpSignup.update({ where, data: { attempts: { increment: 1 } } })
+    return null
+  }
+  await tx.emailOtpSignup.updateMany({ where: { email, expiresAt: { gt: now } }, data: { expiresAt: now } })
+  // Usually creates the member, but the address may have gained an account since the code was sent.
+  const user = await resolveVerifiedMember(tx, email)
+  if (!user) return null
+  const session = await tx.userSession.create({
+    data: { userId: user.id, ...input.session, deviceName, platform, clientName }
+  })
+  return { user, session }
 }
 
 /**
  * Check a code and, on a match, consume every challenge of the user and create the session. Failures
  * return null instead of throwing: a throw would roll back the attempt counters.
  */
-export async function redeemChallenge(input: {
-  challengeHash: string
-  matches: (subject: OtpSubject, codeHash: string) => boolean
-  session: { tokenHash: string; expiresAt: Date }
-}): Promise<{ user: UserRecord; session: UserSessionRecord } | null> {
+export async function redeemChallenge(input: Redemption & { allowSignup: boolean }): Promise<Redeemed> {
   const where = { challengeHash: input.challengeHash }
   return prisma.$transaction(async (tx) => {
+    if (input.allowSignup) await lockAccounts(tx)
     const ref = await tx.emailOtpChallenge.findUnique({ where, select: { userId: true } })
-    if (!ref) return null
+    if (!ref) return input.allowSignup ? redeemSignup(tx, input) : null
     const user = await lockUser(tx, ref.userId)
     if (!isEligible(user)) return null
 
@@ -149,5 +236,5 @@ export async function redeemChallenge(input: {
       }
     })
     return { user, session }
-  }, TX_OPTIONS)
+  }, ACCOUNT_TX_OPTIONS)
 }

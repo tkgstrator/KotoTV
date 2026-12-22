@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import path from 'node:path'
+import { accessHostGuard } from '@server/lib/access-host-guard'
 import { type AuthVariables, authMiddleware } from '@server/lib/auth-middleware'
 import { env } from '@server/lib/config'
 import { logger as pinoLogger } from '@server/lib/logger'
@@ -36,6 +37,8 @@ const apiApp = new Hono<{ Variables: AuthVariables }>()
       durationMs: Date.now() - start
     })
   })
+  // Before auth, API and static routes: the public sign-in host must not reach any of them.
+  .use('*', accessHostGuard)
   .use('/api/*', authMiddleware)
   .onError((err, c) => {
     const rid = c.get('requestId')

@@ -3,6 +3,7 @@ import { env } from '@server/lib/config'
 import { describeDbError, withSanitizedDbErrors } from '@server/lib/db-errors'
 import { logger as rootLogger } from '@server/lib/logger'
 import {
+  canProvisionMembers,
   createSessionCredentials,
   generateOpaqueToken,
   generateSixDigitCode,
@@ -34,6 +35,11 @@ export async function isEmailOtpAvailable(): Promise<boolean> {
   return authEnabled && !needsSetup
 }
 
+/** Whether addresses without an account may sign up. */
+export async function isEmailOtpAutoProvisionActive(): Promise<boolean> {
+  return env.EMAIL_OTP_AUTO_PROVISION && emailOtpConfigured() && (await canProvisionMembers())
+}
+
 function hashCode(challengeId: string, subject: OtpSubject, code: string): string {
   const key = env.EMAIL_OTP_HMAC_KEY
   if (!key) throw new Error('EMAIL_OTP_HMAC_KEY is not configured')
@@ -58,6 +64,7 @@ async function deliverCode(input: CodeRequest, challengeId: string, requestedAt:
       device: { deviceName: input.deviceName, platform: input.platform, clientName: input.clientName },
       requestedAt,
       expiresAt,
+      allowSignup: env.EMAIL_OTP_AUTO_PROVISION,
       hashCode: (subject) => hashCode(challengeId, subject, code)
     })
     if (recipient) await sendEmailOtp(recipient.email, code)
@@ -70,7 +77,7 @@ async function deliverCode(input: CodeRequest, challengeId: string, requestedAt:
 
 /**
  * Accept a code request. The account lookup and the mail run after the response, so neither its content
- * nor its timing depends on whether the address belongs to an eligible member.
+ * nor its timing depends on whether the address belongs to an eligible member or may sign up.
  */
 export function requestEmailOtp(input: CodeRequest) {
   if (inFlight.size >= MAX_IN_FLIGHT_DELIVERIES) {
@@ -102,7 +109,8 @@ export async function verifyEmailOtp(
     redeemChallenge({
       challengeHash: hashSecret(challengeId),
       matches: (subject, codeHash) => safeEqualString(hashCode(challengeId, subject, code), codeHash),
-      session
+      session,
+      allowSignup: env.EMAIL_OTP_AUTO_PROVISION
     })
   )
   if (redeemed) return { token, ...redeemed }

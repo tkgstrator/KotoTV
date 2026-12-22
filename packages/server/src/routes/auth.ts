@@ -3,6 +3,7 @@ import { type AuthVariables, requireAuth } from '@server/lib/auth-middleware'
 import { env } from '@server/lib/config'
 import { assertRateLimit, extractClientKey } from '@server/lib/rate-limit'
 import { clearSessionCookie, setSessionCookie } from '@server/lib/session-cookie'
+import accessRoute from '@server/routes/auth-access'
 import emailOtpRoute from '@server/routes/auth-email-otp'
 import {
   AuthStatusResponseSchema,
@@ -19,6 +20,7 @@ import {
   SessionListResponseSchema,
   SetupAdminRequestSchema
 } from '@server/schemas/auth.dto'
+import { isAccessLoginAvailable } from '@server/services/access-login-service'
 import {
   createQuickConnectSession,
   hashPassword,
@@ -33,7 +35,7 @@ import {
   verifyPassword
 } from '@server/services/auth-service'
 import { getAuthStore } from '@server/services/auth-store'
-import { isEmailOtpAvailable } from '@server/services/email-otp-service'
+import { isEmailOtpAutoProvisionActive, isEmailOtpAvailable } from '@server/services/email-otp-service'
 import { streamManager } from '@server/services/stream-manager'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
@@ -48,11 +50,15 @@ const authRoute = new Hono<{ Variables: AuthVariables }>()
   .get('/status', async (c) => {
     const { authEnabled, needsSetup } = await isAuthEnforced()
     const auth = c.get('auth')
+    const accessLoginEnabled = await isAccessLoginAvailable()
     const body = AuthStatusResponseSchema.parse({
       authEnabled,
       needsSetup,
       quickConnectEnabled: !needsSetup,
       emailOtpEnabled: await isEmailOtpAvailable(),
+      emailOtpAutoProvision: await isEmailOtpAutoProvisionActive(),
+      accessLoginEnabled,
+      accessAuthorizeUrl: accessLoginEnabled ? env.CF_ACCESS_AUTHORIZE_URL : null,
       authenticated: auth !== null,
       user: auth ? serializeUser(auth.user) : null
     })
@@ -156,6 +162,9 @@ const authRoute = new Hono<{ Variables: AuthVariables }>()
     })
     return c.json(body)
   })
+
+  // /api/auth/access/{authorize,exchange} — browser sign-in through Cloudflare Access
+  .route('/access', accessRoute)
 
   // POST /api/auth/email-otp/{request,verify} — emailed one-time code sign-in for members
   .route('/email-otp', emailOtpRoute)

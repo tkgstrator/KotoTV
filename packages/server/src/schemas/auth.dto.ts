@@ -47,6 +47,11 @@ export const AuthStatusResponseSchema = z.object({
   needsSetup: z.boolean(),
   quickConnectEnabled: z.boolean(),
   emailOtpEnabled: z.boolean(),
+  /** Whether an address without an account may sign up through email OTP. */
+  emailOtpAutoProvision: z.boolean(),
+  accessLoginEnabled: z.boolean(),
+  /** Where to open the browser sign-in; null while accessLoginEnabled is false. */
+  accessAuthorizeUrl: z.string().url().nullable(),
   authenticated: z.boolean(),
   user: AuthUserSchema.nullable()
 })
@@ -147,6 +152,25 @@ export const EmailOtpVerifyRequestSchema = z.object({
     .max(32)
     .transform((s) => s.replace(/[\s-]/g, ''))
     .pipe(z.string().regex(/^[0-9]{6}$/, 'code must be 6 digits'))
+})
+
+/** The only callback the browser sign-in ever redirects to. */
+export const ACCESS_REDIRECT_URI = 'kototv://auth/callback'
+
+/** 32 bytes as canonical unpadded base64url: the last character has only four significant bits. */
+const Base64Url32BytesSchema = z.string().regex(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/, 'must be 32 base64url bytes')
+
+/** Shaped like Hono's `c.req.queries()`. Unknown parameters are ignored, as OAuth 2.0 requires. */
+export const AccessAuthorizeQuerySchema = z.object({
+  code_challenge: z.tuple([Base64Url32BytesSchema]),
+  code_challenge_method: z.tuple([z.literal('S256')]),
+  state: z.tuple([Base64Url32BytesSchema]),
+  redirect_uri: z.tuple([z.literal(ACCESS_REDIRECT_URI)])
+})
+
+export const AccessExchangeRequestSchema = DeviceMetadataSchema.extend({
+  code: Base64Url32BytesSchema,
+  codeVerifier: Base64Url32BytesSchema
 })
 
 export const CreateUserRequestSchema = z.object({

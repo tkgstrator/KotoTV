@@ -45,6 +45,8 @@ const PUBLIC_EXACT_PATHS = new Set([
   ...SETUP_ALLOWED_PATHS,
   '/api/auth/login',
   '/api/auth/logout',
+  '/api/auth/access/authorize',
+  '/api/auth/access/exchange',
   '/api/auth/email-otp/request',
   '/api/auth/email-otp/verify',
   '/api/auth/quick-connect/initiate',

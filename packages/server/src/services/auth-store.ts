@@ -1,8 +1,8 @@
 import { prisma } from '@server/lib/prisma'
 import type { UserRole } from '@server/schemas/auth.dto'
+import { invalidatePendingSignIns, lockAccounts } from '@server/services/account-tx'
 
 const SETUP_ADVISORY_LOCK_ID = 7349123401n
-const ADMIN_MUTATION_ADVISORY_LOCK_ID = 7349123402n
 
 export interface UserRecord {
   id: string
@@ -162,7 +162,7 @@ export const prismaAuthStore: AuthStore = {
 
   updateUserAtomic: async (id, patch) => {
     return prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ADMIN_MUTATION_ADVISORY_LOCK_ID})`
+      await lockAccounts(tx)
       const existing = await tx.user.findUnique({ where: { id } })
       if (!existing) return { ok: false, reason: 'not_found' }
 
@@ -175,7 +175,7 @@ export const prismaAuthStore: AuthStore = {
 
       const plan = planUserUpdate(existing, patch)
       if (!plan) return { ok: false, reason: 'email_not_allowed' }
-      // Emails are only written here, under the advisory lock, so this check cannot race.
+      // Emails are only ever written under the advisory lock, so this check cannot race.
       if (plan.data.email) {
         const owner = await tx.user.findUnique({ where: { email: plan.data.email }, select: { id: true } })
         if (owner && owner.id !== id) return { ok: false, reason: 'email_taken' }
@@ -184,7 +184,10 @@ export const prismaAuthStore: AuthStore = {
       // The update locks the user row first. Email OTP sign-in takes the same lock, so it either sees
       // the new state or has already created a session that is revoked below.
       const updated = await tx.user.update({ where: { id }, data: plan.data })
-      if (plan.invalidateEmailOtp) await tx.emailOtpChallenge.deleteMany({ where: { userId: id } })
+      if (plan.invalidateEmailOtp) {
+        await tx.emailOtpChallenge.deleteMany({ where: { userId: id } })
+        await invalidatePendingSignIns(tx, [existing.email, updated.email])
+      }
       if (plan.revokeAccess) {
         await tx.userSession.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date() } })
       }
@@ -194,7 +197,7 @@ export const prismaAuthStore: AuthStore = {
 
   deleteUserAtomic: async (id) => {
     return prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ADMIN_MUTATION_ADVISORY_LOCK_ID})`
+      await lockAccounts(tx)
       const existing = await tx.user.findUnique({ where: { id } })
       if (!existing) return { ok: false, reason: 'not_found' }
 
@@ -204,6 +207,7 @@ export const prismaAuthStore: AuthStore = {
       }
 
       await tx.user.delete({ where: { id } })
+      await invalidatePendingSignIns(tx, [existing.email])
       return { ok: true, value: undefined }
     })
   },

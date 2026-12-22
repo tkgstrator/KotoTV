@@ -53,6 +53,11 @@ services:
       EMAIL_OTP_CF_API_TOKEN: ${EMAIL_OTP_CF_API_TOKEN:-}
       EMAIL_OTP_HMAC_KEY: ${EMAIL_OTP_HMAC_KEY:-}
       EMAIL_OTP_FROM: ${EMAIL_OTP_FROM:-noreply@qleap.jp}
+      EMAIL_OTP_AUTO_PROVISION: ${EMAIL_OTP_AUTO_PROVISION:-false}
+      # Cloudflare Access sign-in (docs/access-login.md). Leave all unset to disable.
+      CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:-}
+      CF_ACCESS_AUD: ${CF_ACCESS_AUD:-}
+      CF_ACCESS_AUTHORIZE_URL: ${CF_ACCESS_AUTHORIZE_URL:-}
     tmpfs:
       - /app/data/hls:size=512M,mode=0755,uid=10001,gid=10001,noexec,nosuid,nodev
     volumes:

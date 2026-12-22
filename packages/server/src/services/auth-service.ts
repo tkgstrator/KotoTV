@@ -204,6 +204,15 @@ export async function isAuthEnforced(): Promise<{ authEnabled: boolean; needsSet
   return { authEnabled: !needsSetup, needsSetup }
 }
 
+/**
+ * Sign-in methods that create members on their own need enforced auth and an active admin: a member
+ * created before the initial setup would lock everybody out of it.
+ */
+export async function canProvisionMembers(): Promise<boolean> {
+  const { authEnabled, needsSetup } = await isAuthEnforced()
+  return authEnabled && !needsSetup && (await getAuthStore().countActiveAdmins()) > 0
+}
+
 export async function createQuickConnectSession(params: {
   deviceName: string
   platform: string

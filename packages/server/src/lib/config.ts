@@ -35,6 +35,15 @@ function isStrongHmacKey(value: string): boolean {
 
 const EMAIL_OTP_REQUIRED_KEYS = ['EMAIL_OTP_CF_ACCOUNT_ID', 'EMAIL_OTP_CF_API_TOKEN', 'EMAIL_OTP_HMAC_KEY'] as const
 
+const CF_ACCESS_KEYS = ['CF_ACCESS_TEAM_DOMAIN', 'CF_ACCESS_AUD', 'CF_ACCESS_AUTHORIZE_URL'] as const
+
+/** The exact public sign-in URL: https on the default port, nothing but the fixed path. */
+function isAccessAuthorizeUrl(value: string): boolean {
+  if (!URL.canParse(value)) return false
+  const url = new URL(value)
+  return url.protocol === 'https:' && value === `https://${url.hostname}/api/auth/access/authorize`
+}
+
 const BaseEnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(11575),
@@ -145,18 +154,62 @@ const BaseEnvSchema = z.object({
     z.string().refine(isStrongHmacKey, 'must encode at least 32 random bytes (e.g. `openssl rand -hex 32`)').optional()
   ),
   /* Bare sender address on a domain onboarded to Email Sending; the display name is fixed to KotoTV. */
-  EMAIL_OTP_FROM: z.preprocess(emptyAsUnset, z.string().email().default('noreply@qleap.jp'))
+  EMAIL_OTP_FROM: z.preprocess(emptyAsUnset, z.string().email().default('noreply@qleap.jp')),
+  /* Opt-in: a verified address without an account becomes an ordinary member. */
+  EMAIL_OTP_AUTO_PROVISION: BooleanEnvSchema,
+  /* ── Cloudflare Access browser sign-in ──
+   * Disabled while all three are unset; a partial set aborts startup.
+   * Team domain: signing keys are only ever fetched from here, and it must match the token issuer. */
+  CF_ACCESS_TEAM_DOMAIN: z.preprocess(
+    emptyAsUnset,
+    z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^(https:\/\/)?[a-z0-9-]+\.cloudflareaccess\.com\/?$/, 'must look like <team>.cloudflareaccess.com')
+      .transform((v) => v.replace(/^https:\/\/|\/$/g, ''))
+      .optional()
+  ),
+  /* Application Audience (AUD) tag of the Access application on the public sign-in host. */
+  CF_ACCESS_AUD: z.preprocess(
+    emptyAsUnset,
+    z
+      .string()
+      .regex(/^[0-9a-f]{64}$/, 'must be a 64-character lowercase hex AUD tag')
+      .optional()
+  ),
+  /* Public sign-in URL. On its host every other path and method is refused (see access-host-guard). */
+  CF_ACCESS_AUTHORIZE_URL: z.preprocess(
+    emptyAsUnset,
+    z
+      .string()
+      .refine(isAccessAuthorizeUrl, 'must be https://<lowercase public host>/api/auth/access/authorize')
+      .optional()
+  )
 })
 
 /** Exported for tests; runtime code reads the parsed `env`. */
 export const EnvSchema = BaseEnvSchema.superRefine((value, ctx) => {
-  const missing = EMAIL_OTP_REQUIRED_KEYS.filter((key) => value[key] === undefined)
-  if (missing.length === 0 || missing.length === EMAIL_OTP_REQUIRED_KEYS.length) return
-  for (const key of missing) {
+  const groups = [
+    { feature: 'email OTP', keys: EMAIL_OTP_REQUIRED_KEYS },
+    { feature: 'Cloudflare Access sign-in', keys: CF_ACCESS_KEYS }
+  ]
+  for (const { feature, keys } of groups) {
+    const missing = keys.filter((key) => value[key] === undefined)
+    if (missing.length === keys.length) continue
+    for (const key of missing) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key],
+        message: `required when ${feature} is configured; set all of ${keys.join(', ')} or none`
+      })
+    }
+  }
+  if (value.EMAIL_OTP_AUTO_PROVISION && EMAIL_OTP_REQUIRED_KEYS.every((key) => value[key] === undefined)) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      path: [key],
-      message: `required when email OTP is configured; set all of ${EMAIL_OTP_REQUIRED_KEYS.join(', ')} or none`
+      path: ['EMAIL_OTP_AUTO_PROVISION'],
+      message: `requires email OTP; set ${EMAIL_OTP_REQUIRED_KEYS.join(', ')} as well`
     })
   }
 })

@@ -442,6 +442,44 @@ model EmailOtpLimit {
   @@map("email_otp_limits")
 }
 
+/// One code mailed to an address that had no account yet (EMAIL_OTP_AUTO_PROVISION). There is no user to
+/// hang limits on, so rows stay for the whole 24-hour limit window and double as the per-address and
+/// server-wide counters. Redeeming or invalidating a code only moves `expiresAt` to now.
+model EmailOtpSignup {
+  id            String   @id @default(uuid())
+  challengeHash String   @unique @map("challenge_hash")
+  /// Normalized like User.email.
+  email         String
+  /// HMAC over the challenge ID, email and code.
+  codeHash      String   @map("code_hash")
+  attempts      Int      @default(0)
+  deviceName    String   @map("device_name")
+  platform      String
+  clientName    String   @map("client_name")
+  expiresAt     DateTime @map("expires_at") @db.Timestamptz
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([email, createdAt])
+  @@index([createdAt])
+  @@map("email_otp_signups")
+}
+
+/// One-time authorization code of the Cloudflare Access browser sign-in. Only its hash is stored.
+model AccessAuthCode {
+  id            String   @id @default(uuid())
+  codeHash      String   @unique @map("code_hash")
+  /// Address from the verified Access token, normalized like User.email.
+  email         String
+  /// PKCE S256 challenge.
+  codeChallenge String   @map("code_challenge")
+  expiresAt     DateTime @map("expires_at") @db.Timestamptz
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([email, createdAt])
+  @@index([expiresAt])
+  @@map("access_auth_codes")
+}
+
 model ServerSetting {
   key       String   @id
   value     String
