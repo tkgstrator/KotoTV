@@ -24,7 +24,18 @@ export const WEBHOOK_EVENT_NAMES = [
   'encode_failed'
 ] as const
 
-const EnvSchema = z.object({
+/** compose passes unset variables through as '', so an empty string has to mean "not set". */
+const emptyAsUnset = (v: unknown) => (typeof v === 'string' && v.trim() === '' ? undefined : v)
+
+/** At least 32 bytes of key material: hex (64+ chars) or base64 / base64url (43+ chars). */
+function isStrongHmacKey(value: string): boolean {
+  if (/^[0-9a-f]+$/i.test(value)) return value.length >= 64
+  return /^[A-Za-z0-9+/_-]{43,}={0,2}$/.test(value)
+}
+
+const EMAIL_OTP_REQUIRED_KEYS = ['EMAIL_OTP_CF_ACCOUNT_ID', 'EMAIL_OTP_CF_API_TOKEN', 'EMAIL_OTP_HMAC_KEY'] as const
+
+const BaseEnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(11575),
   DATABASE_URL: z.string().url(),
@@ -110,7 +121,44 @@ const EnvSchema = z.object({
   /* Tick interval (ms) to re-evaluate 'idle' timing encode jobs. */
   ENCODE_IDLE_POLL_MS: z.coerce.number().int().min(1000).max(300_000).default(15_000),
   /* Extra free space (MiB) above RECORDING_MIN_FREE_MB required to start/keep chase playback. */
-  CHASE_FREE_MARGIN_MB: z.coerce.number().int().min(0).max(100_000).default(256)
+  CHASE_FREE_MARGIN_MB: z.coerce.number().int().min(0).max(100_000).default(256),
+  /* ── Email OTP sign-in (Cloudflare Email Sending) ──
+   * Disabled while all three required values are unset; a partial set aborts startup.
+   * Messages must never echo the value: they end up in the startup error. */
+  EMAIL_OTP_CF_ACCOUNT_ID: z.preprocess(
+    emptyAsUnset,
+    z
+      .string()
+      .regex(/^[0-9a-f]{32}$/i, 'must be a 32-character hex Cloudflare account ID')
+      .optional()
+  ),
+  EMAIL_OTP_CF_API_TOKEN: z.preprocess(
+    emptyAsUnset,
+    z
+      .string()
+      .regex(/^[\x21-\x7e]{20,}$/, 'must be a Cloudflare API token without whitespace')
+      .optional()
+  ),
+  /* Server-side key for hashing one-time codes. Rotating it invalidates outstanding codes. */
+  EMAIL_OTP_HMAC_KEY: z.preprocess(
+    emptyAsUnset,
+    z.string().refine(isStrongHmacKey, 'must encode at least 32 random bytes (e.g. `openssl rand -hex 32`)').optional()
+  ),
+  /* Bare sender address on a domain onboarded to Email Sending; the display name is fixed to KotoTV. */
+  EMAIL_OTP_FROM: z.preprocess(emptyAsUnset, z.string().email().default('noreply@qleap.jp'))
+})
+
+/** Exported for tests; runtime code reads the parsed `env`. */
+export const EnvSchema = BaseEnvSchema.superRefine((value, ctx) => {
+  const missing = EMAIL_OTP_REQUIRED_KEYS.filter((key) => value[key] === undefined)
+  if (missing.length === 0 || missing.length === EMAIL_OTP_REQUIRED_KEYS.length) return
+  for (const key of missing) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: [key],
+      message: `required when email OTP is configured; set all of ${EMAIL_OTP_REQUIRED_KEYS.join(', ')} or none`
+    })
+  }
 })
 
 const result = EnvSchema.safeParse(Bun.env)

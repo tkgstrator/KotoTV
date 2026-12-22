@@ -1,5 +1,6 @@
 import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/api/client'
+import { emailUpdateError } from '@/lib/user-email'
 
 export interface AuthUser {
   id: string
@@ -9,6 +10,11 @@ export interface AuthUser {
   disabled: boolean
   createdAt: string
   updatedAt: string
+}
+
+/** Admin-only view from `/api/users`; the email is never part of the auth status user. */
+export interface ManagedUser extends AuthUser {
+  email: string | null
 }
 
 export interface AuthStatus {
@@ -198,13 +204,13 @@ export function useAuthorizeQuickConnect() {
 }
 
 export function useUsers(enabled: boolean) {
-  return useQuery<{ users: AuthUser[] }>({
+  return useQuery<{ users: ManagedUser[] }>({
     queryKey: ['users'],
     enabled,
     queryFn: async () => {
       const res = await api.api.users.$get()
       if (!res.ok) throw new Error(await readErrorMessage(res, 'ユーザー一覧の取得に失敗しました'))
-      return (await res.json()) as { users: AuthUser[] }
+      return (await res.json()) as { users: ManagedUser[] }
     }
   })
 }
@@ -237,12 +243,20 @@ export function useUpdateUser() {
       password?: string
       role?: 'admin' | 'member'
       disabled?: boolean
+      /** `null` clears the sign-in email; omit to leave it unchanged. */
+      email?: string | null
     }) => {
       const { id, ...json } = input
       const res = await api.api.users[':id'].$patch({ param: { id }, json })
-      if (!res.ok) throw new Error(await readErrorMessage(res, 'ユーザーの更新に失敗しました'))
+      if (!res.ok) {
+        const emailError = json.email !== undefined ? emailUpdateError(res.status) : null
+        if (emailError) throw emailError
+        throw new Error(await readErrorMessage(res, 'ユーザーの更新に失敗しました'))
+      }
       return res.json()
     },
+    // Callers show the error themselves (inline or toast); skip the global toast so it appears once.
+    onError: () => {},
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['users'] })
       // Self edits (display name) must reach the top bar / account panel immediately.

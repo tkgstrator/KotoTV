@@ -111,7 +111,7 @@ function UsersPage() {
         {isAdmin && (
           <TabsContent value='users' className='mt-0'>
             <p className='mb-3 text-footnote text-muted-foreground'>
-              無効化・権限変更・パスワードリセットを行うと、対象ユーザーの全デバイスセッションは即時失効します。
+              無効化・権限変更・メールアドレス変更・パスワードリセットを行うと、対象ユーザーの全デバイスセッションは即時失効します。
             </p>
             <UserManagementPanel
               users={users.data?.users ?? []}

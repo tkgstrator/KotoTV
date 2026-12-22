@@ -150,6 +150,8 @@ docker compose up -d
 
 ブラウザで `http://localhost:11575` へ。Mirakc 側の DVB デバイスマウント / HW アクセラレーション設定は [`compose.yaml`](compose.yaml) を参照。
 
+メンバーがメールの 6 桁コードでログインできるようにする場合は、[メール OTP ログインの設定](docs/email-otp.md) を参照してください（既定では無効）。
+
 ---
 
 ## 開発者向け

@@ -12,6 +12,25 @@ export const AuthUserSchema = z.object({
   updatedAt: z.string().datetime()
 })
 
+/** Admin-only view of a user. Every other DTO uses AuthUserSchema, which never carries the email. */
+export const AdminUserSchema = AuthUserSchema.extend({
+  email: z.string().nullable()
+})
+
+/**
+ * One bare ASCII address, normalized to lowercase. ASCII is checked before lowercasing because some
+ * non-ASCII letters (e.g. U+212A KELVIN SIGN) lowercase to ASCII and would alias another address.
+ */
+export const NormalizedEmailSchema = z
+  .string()
+  .trim()
+  .max(254)
+  .regex(/^[\x21-\x7e]+$/, 'email must be ASCII without spaces')
+  .regex(/^[^@]{1,64}@[^@]+$/, 'invalid email')
+  .regex(/^[^@]*[^@.]@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i, 'invalid email')
+  .email()
+  .toLowerCase()
+
 export const UserSessionSchema = z.object({
   id: z.string().uuid(),
   deviceName: z.string(),
@@ -27,6 +46,7 @@ export const AuthStatusResponseSchema = z.object({
   authEnabled: z.boolean(),
   needsSetup: z.boolean(),
   quickConnectEnabled: z.boolean(),
+  emailOtpEnabled: z.boolean(),
   authenticated: z.boolean(),
   user: AuthUserSchema.nullable()
 })
@@ -110,6 +130,25 @@ export const QuickConnectExchangeRequestSchema = z.object({
   secret: z.string().min(16)
 })
 
+export const EmailOtpRequestSchema = DeviceMetadataSchema.extend({
+  email: NormalizedEmailSchema
+})
+
+export const EmailOtpRequestResponseSchema = z.object({
+  challengeId: z.string(),
+  expiresAt: z.string().datetime(),
+  resendAfterSeconds: z.number().int().positive()
+})
+
+export const EmailOtpVerifyRequestSchema = z.object({
+  challengeId: z.string().min(16).max(256),
+  code: z
+    .string()
+    .max(32)
+    .transform((s) => s.replace(/[\s-]/g, ''))
+    .pipe(z.string().regex(/^[0-9]{6}$/, 'code must be 6 digits'))
+})
+
 export const CreateUserRequestSchema = z.object({
   username: z
     .string()
@@ -126,15 +165,18 @@ export const UpdateUserRequestSchema = z.object({
   displayName: z.string().trim().min(1).max(80).optional(),
   password: z.string().min(8).max(128).optional(),
   role: UserRoleSchema.optional(),
-  disabled: z.boolean().optional()
+  disabled: z.boolean().optional(),
+  /** null clears the address; omitted leaves it unchanged. */
+  email: NormalizedEmailSchema.nullable().optional()
 })
 
 export const UserListResponseSchema = z.object({
-  users: z.array(AuthUserSchema)
+  users: z.array(AdminUserSchema)
 })
 
 export type UserRole = z.infer<typeof UserRoleSchema>
 export type AuthUser = z.infer<typeof AuthUserSchema>
+export type AdminUser = z.infer<typeof AdminUserSchema>
 export type UserSessionDto = z.infer<typeof UserSessionSchema>
 export type AuthStatusResponse = z.infer<typeof AuthStatusResponseSchema>
 export type AuthTokenResponse = z.infer<typeof AuthTokenResponseSchema>

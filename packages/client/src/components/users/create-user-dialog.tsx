@@ -29,7 +29,9 @@ export function CreateUserDialog({ open, onOpenChange }: { open: boolean; onOpen
       <DialogContent className='sm:max-w-md'>
         <DialogHeader>
           <DialogTitle>ユーザーを追加</DialogTitle>
-          <DialogDescription>家族や他の端末向けのアカウントを作成します。</DialogDescription>
+          <DialogDescription>
+            家族や他の端末向けのアカウントを作成します。サインイン用メールアドレスは追加後に編集画面で設定できます。
+          </DialogDescription>
         </DialogHeader>
         {/* Mounted only while open, so every dismissal discards typed passwords / role. */}
         {open && <CreateUserForm createUser={createUser} onDone={() => onOpenChange(false)} />}

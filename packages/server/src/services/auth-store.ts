@@ -9,6 +9,7 @@ export interface UserRecord {
   username: string
   displayName: string
   passwordHash: string
+  email: string | null
   role: UserRole
   disabled: boolean
   createdAt: Date
@@ -55,6 +56,35 @@ export type QuickConnectConsumeResult =
 
 export type AtomicAdminGuardResult<T> = { ok: true; value: T } | { ok: false; reason: 'not_found' | 'last_admin' }
 
+export type UserPatch = Partial<Pick<UserRecord, 'displayName' | 'passwordHash' | 'role' | 'disabled' | 'email'>>
+
+export type UpdateUserResult =
+  /** `accessRevoked`: every session of the user was revoked, so the caller must drop stream leases too. */
+  | { ok: true; value: UserRecord; accessRevoked: boolean }
+  | { ok: false; reason: 'not_found' | 'last_admin' | 'email_not_allowed' | 'email_taken' }
+
+/** Resolve a patch against the current row. null: the resulting account may not have that email. */
+export function planUserUpdate(
+  existing: UserRecord,
+  patch: UserPatch
+): { data: UserPatch; revokeAccess: boolean; invalidateEmailOtp: boolean } | null {
+  const role = patch.role ?? existing.role
+  const disabled = patch.disabled ?? existing.disabled
+  const requested = patch.email === undefined ? existing.email : patch.email
+  if (role === 'admin' && patch.email) return null
+  const email = role === 'admin' ? null : requested
+  const emailChanged = email !== existing.email
+  if (emailChanged && email !== null && disabled) return null
+
+  const revokeAccess =
+    emailChanged || patch.disabled === true || patch.passwordHash !== undefined || role !== existing.role
+  return {
+    data: { ...patch, email },
+    revokeAccess,
+    invalidateEmailOtp: revokeAccess || disabled !== existing.disabled
+  }
+}
+
 export interface AuthStore {
   countUsers(): Promise<number>
   countActiveAdmins(): Promise<number>
@@ -68,10 +98,7 @@ export interface AuthStore {
     passwordHash: string
     role: UserRole
   }): Promise<UserRecord>
-  updateUserAtomic(
-    id: string,
-    patch: Partial<Pick<UserRecord, 'displayName' | 'passwordHash' | 'role' | 'disabled'>>
-  ): Promise<AtomicAdminGuardResult<UserRecord>>
+  updateUserAtomic(id: string, patch: UserPatch): Promise<UpdateUserResult>
   deleteUserAtomic(id: string): Promise<AtomicAdminGuardResult<void>>
 
   createSession(input: {
@@ -87,7 +114,6 @@ export interface AuthStore {
   listSessionsByUser(userId: string): Promise<UserSessionRecord[]>
   findSessionById(id: string): Promise<UserSessionRecord | null>
   revokeSession(id: string, now: Date): Promise<void>
-  revokeAllSessionsForUser(userId: string, now: Date): Promise<void>
 
   countPendingQuickConnects(now: Date): Promise<number>
   createQuickConnect(input: {
@@ -147,8 +173,22 @@ export const prismaAuthStore: AuthStore = {
         if (activeAdmins <= 1) return { ok: false, reason: 'last_admin' }
       }
 
-      const updated = await tx.user.update({ where: { id }, data: patch })
-      return { ok: true, value: updated }
+      const plan = planUserUpdate(existing, patch)
+      if (!plan) return { ok: false, reason: 'email_not_allowed' }
+      // Emails are only written here, under the advisory lock, so this check cannot race.
+      if (plan.data.email) {
+        const owner = await tx.user.findUnique({ where: { email: plan.data.email }, select: { id: true } })
+        if (owner && owner.id !== id) return { ok: false, reason: 'email_taken' }
+      }
+
+      // The update locks the user row first. Email OTP sign-in takes the same lock, so it either sees
+      // the new state or has already created a session that is revoked below.
+      const updated = await tx.user.update({ where: { id }, data: plan.data })
+      if (plan.invalidateEmailOtp) await tx.emailOtpChallenge.deleteMany({ where: { userId: id } })
+      if (plan.revokeAccess) {
+        await tx.userSession.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date() } })
+      }
+      return { ok: true, value: updated, accessRevoked: plan.revokeAccess }
     })
   },
 
@@ -188,9 +228,6 @@ export const prismaAuthStore: AuthStore = {
   findSessionById: (id) => prisma.userSession.findUnique({ where: { id } }),
   revokeSession: async (id, now) => {
     await prisma.userSession.update({ where: { id }, data: { revokedAt: now } })
-  },
-  revokeAllSessionsForUser: async (userId, now) => {
-    await prisma.userSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: now } })
   },
 
   countPendingQuickConnects: (now) =>

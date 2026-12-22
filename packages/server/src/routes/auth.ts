@@ -2,6 +2,8 @@ import { zValidator } from '@hono/zod-validator'
 import { type AuthVariables, requireAuth } from '@server/lib/auth-middleware'
 import { env } from '@server/lib/config'
 import { assertRateLimit, extractClientKey } from '@server/lib/rate-limit'
+import { clearSessionCookie, setSessionCookie } from '@server/lib/session-cookie'
+import emailOtpRoute from '@server/routes/auth-email-otp'
 import {
   AuthStatusResponseSchema,
   AuthTokenResponseSchema,
@@ -24,7 +26,6 @@ import {
   invalidateUserCountCache,
   isAuthEnforced,
   issueSession,
-  SESSION_COOKIE_NAME,
   safeEqualString,
   serializeSession,
   serializeUser,
@@ -32,42 +33,15 @@ import {
   verifyPassword
 } from '@server/services/auth-service'
 import { getAuthStore } from '@server/services/auth-store'
+import { isEmailOtpAvailable } from '@server/services/email-otp-service'
 import { streamManager } from '@server/services/stream-manager'
-import { type Context, Hono } from 'hono'
-import { deleteCookie, setCookie } from 'hono/cookie'
+import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { z } from 'zod'
 
 const SessionIdParamSchema = z.object({
   id: z.string().uuid()
 })
-
-function shouldUseSecureCookie(c: Context): boolean {
-  if (env.COOKIE_SECURE === 'true') return true
-  if (env.COOKIE_SECURE === 'false') return false
-  if (env.TRUST_PROXY) {
-    const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
-    if (proto === 'https') return true
-    if (proto === 'http') return false
-  }
-  return c.req.url.startsWith('https://')
-}
-
-function cookieBaseOptions(c: Context) {
-  return {
-    httpOnly: true,
-    sameSite: 'Lax' as const,
-    path: '/',
-    secure: shouldUseSecureCookie(c)
-  }
-}
-
-function setSessionCookie(c: Context, token: string): void {
-  setCookie(c, SESSION_COOKIE_NAME, token, {
-    ...cookieBaseOptions(c),
-    maxAge: env.SESSION_TTL_DAYS * 24 * 60 * 60
-  })
-}
 
 const authRoute = new Hono<{ Variables: AuthVariables }>()
   // GET /api/auth/status — public discovery endpoint for Web & Apple native clients
@@ -78,6 +52,7 @@ const authRoute = new Hono<{ Variables: AuthVariables }>()
       authEnabled,
       needsSetup,
       quickConnectEnabled: !needsSetup,
+      emailOtpEnabled: await isEmailOtpAvailable(),
       authenticated: auth !== null,
       user: auth ? serializeUser(auth.user) : null
     })
@@ -182,6 +157,9 @@ const authRoute = new Hono<{ Variables: AuthVariables }>()
     return c.json(body)
   })
 
+  // POST /api/auth/email-otp/{request,verify} — emailed one-time code sign-in for members
+  .route('/email-otp', emailOtpRoute)
+
   // POST /api/auth/logout — public so expired sessions can always clear their cookie
   .post('/logout', async (c) => {
     const auth = c.get('auth')
@@ -189,7 +167,7 @@ const authRoute = new Hono<{ Variables: AuthVariables }>()
       await getAuthStore().revokeSession(auth.session.id, new Date())
       streamManager.revokeAuthSessionLeases(auth.session.id)
     }
-    deleteCookie(c, SESSION_COOKIE_NAME, cookieBaseOptions(c))
+    clearSessionCookie(c)
     return new Response(null, { status: 204 })
   })
 
@@ -225,7 +203,7 @@ const authRoute = new Hono<{ Variables: AuthVariables }>()
       throw new HTTPException(404, { message: 'user not found' })
     }
 
-    await store.revokeAllSessionsForUser(auth.user.id, new Date())
+    // updateUserAtomic already revoked every session. Revoking again here could hit a newer sign-in.
     streamManager.revokeUserLeases(auth.user.id)
 
     const { token, session } = await issueSession({

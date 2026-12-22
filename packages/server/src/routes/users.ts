@@ -1,7 +1,13 @@
 import { zValidator } from '@hono/zod-validator'
 import { type AuthVariables, requireAdmin } from '@server/lib/auth-middleware'
+import { withSanitizedDbErrors } from '@server/lib/db-errors'
 import { CreateUserRequestSchema, UpdateUserRequestSchema, UserListResponseSchema } from '@server/schemas/auth.dto'
-import { hashPassword, invalidateUserCountCache, serializeUser } from '@server/services/auth-service'
+import {
+  hashPassword,
+  invalidateUserCountCache,
+  serializeAdminUser,
+  serializeUser
+} from '@server/services/auth-service'
 import { getAuthStore } from '@server/services/auth-store'
 import { streamManager } from '@server/services/stream-manager'
 import { Hono } from 'hono'
@@ -17,7 +23,7 @@ const usersRoute = new Hono<{ Variables: AuthVariables }>()
     requireAdmin(c)
     const users = await getAuthStore().listUsers()
     const body = UserListResponseSchema.parse({
-      users: users.map(serializeUser)
+      users: users.map(serializeAdminUser)
     })
     return c.json(body)
   })
@@ -57,29 +63,30 @@ const usersRoute = new Hono<{ Variables: AuthVariables }>()
     }
 
     const nextPasswordHash = patch.password ? await hashPassword(patch.password) : undefined
-    const result = await store.updateUserAtomic(id, {
-      ...(patch.displayName !== undefined ? { displayName: patch.displayName } : {}),
-      ...(nextPasswordHash !== undefined ? { passwordHash: nextPasswordHash } : {}),
-      ...(patch.role !== undefined ? { role: patch.role } : {}),
-      ...(patch.disabled !== undefined ? { disabled: patch.disabled } : {})
-    })
+    const result = await withSanitizedDbErrors('users.update', () =>
+      store.updateUserAtomic(id, {
+        ...(patch.displayName !== undefined ? { displayName: patch.displayName } : {}),
+        ...(nextPasswordHash !== undefined ? { passwordHash: nextPasswordHash } : {}),
+        ...(patch.role !== undefined ? { role: patch.role } : {}),
+        ...(patch.disabled !== undefined ? { disabled: patch.disabled } : {}),
+        ...(patch.email !== undefined ? { email: patch.email } : {})
+      })
+    )
 
     if (!result.ok) {
-      if (result.reason === 'not_found') {
-        throw new HTTPException(404, { message: 'user not found' })
+      switch (result.reason) {
+        case 'not_found':
+          throw new HTTPException(404, { message: 'user not found' })
+        case 'email_taken':
+          throw new HTTPException(409, { message: 'email already in use' })
+        case 'email_not_allowed':
+          throw new HTTPException(400, { message: 'email can only be set on an active member' })
+        case 'last_admin':
+          throw new HTTPException(400, { message: 'at least one active admin must remain' })
       }
-      throw new HTTPException(400, { message: 'at least one active admin must remain' })
     }
 
-    const shouldRevokeSessions =
-      patch.disabled === true ||
-      nextPasswordHash !== undefined ||
-      (patch.role !== undefined && patch.role !== existing.role)
-
-    if (shouldRevokeSessions) {
-      await store.revokeAllSessionsForUser(id, new Date())
-      streamManager.revokeUserLeases(id)
-    }
+    if (result.accessRevoked) streamManager.revokeUserLeases(id)
 
     return c.json(serializeUser(result.value))
   })

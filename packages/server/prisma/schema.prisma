@@ -349,6 +349,8 @@ model User {
   username     String   @unique
   displayName  String   @map("display_name")
   passwordHash String   @map("password_hash")
+  /// Email OTP sign-in address, stored normalized (trimmed, lowercase ASCII). Always null for admins.
+  email        String?  @unique
   role         UserRole @default(member)
   disabled     Boolean  @default(false)
   createdAt    DateTime @default(now()) @map("created_at")
@@ -356,6 +358,8 @@ model User {
 
   sessions             UserSession[]
   quickConnectRequests QuickConnectRequest[]
+  emailOtpChallenges   EmailOtpChallenge[]
+  emailOtpLimit        EmailOtpLimit?
   recordingRules       RecordingRule[]
   recordingSchedules   RecordingSchedule[]
   recordingPlaybacks   RecordingPlayback[]
@@ -402,6 +406,40 @@ model QuickConnectRequest {
   @@index([status, expiresAt])
   @@index([userId])
   @@map("quick_connect_requests")
+}
+
+/// One emailed sign-in code. Neither the raw challenge ID nor the code is stored.
+model EmailOtpChallenge {
+  id            String   @id @default(uuid())
+  challengeHash String   @unique @map("challenge_hash")
+  userId        String   @map("user_id")
+  /// HMAC over the challenge ID, user ID, email and code.
+  codeHash      String   @map("code_hash")
+  attempts      Int      @default(0)
+  deviceName    String   @map("device_name")
+  platform      String
+  clientName    String   @map("client_name")
+  expiresAt     DateTime @map("expires_at") @db.Timestamptz
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("email_otp_challenges")
+}
+
+/// Per-user send and failed-guess counters. They outlive challenges and server restarts.
+model EmailOtpLimit {
+  userId              String    @id @map("user_id")
+  lastSentAt          DateTime? @map("last_sent_at") @db.Timestamptz
+  sendCount           Int       @default(0) @map("send_count")
+  sendWindowStartedAt DateTime? @map("send_window_started_at") @db.Timestamptz
+  failCount           Int       @default(0) @map("fail_count")
+  failWindowStartedAt DateTime? @map("fail_window_started_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("email_otp_limits")
 }
 
 model ServerSetting {

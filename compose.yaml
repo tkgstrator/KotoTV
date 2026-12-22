@@ -48,6 +48,11 @@ services:
       HLS_DIR: ${HLS_DIR:-/app/data/hls}
       HLS_IDLE_KILL_MS: ${HLS_IDLE_KILL_MS:-15000}
       RECORDINGS_DIR: ${RECORDINGS_DIR:-/app/data/recordings}
+      # Email OTP sign-in (docs/email-otp.md). Leave all unset to disable.
+      EMAIL_OTP_CF_ACCOUNT_ID: ${EMAIL_OTP_CF_ACCOUNT_ID:-}
+      EMAIL_OTP_CF_API_TOKEN: ${EMAIL_OTP_CF_API_TOKEN:-}
+      EMAIL_OTP_HMAC_KEY: ${EMAIL_OTP_HMAC_KEY:-}
+      EMAIL_OTP_FROM: ${EMAIL_OTP_FROM:-noreply@qleap.jp}
     tmpfs:
       - /app/data/hls:size=512M,mode=0755,uid=10001,gid=10001,noexec,nosuid,nodev
     volumes:

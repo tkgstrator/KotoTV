@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { env } from '@server/lib/config'
-import type { AuthUser, UserSessionDto } from '@server/schemas/auth.dto'
+import type { AdminUser, AuthUser, UserSessionDto } from '@server/schemas/auth.dto'
 import { getAuthStore, onAuthStoreChange, type UserRecord, type UserSessionRecord } from '@server/services/auth-store'
 import { HTTPException } from 'hono/http-exception'
 
@@ -119,6 +119,11 @@ export function serializeUser(row: UserRecord): AuthUser {
   }
 }
 
+/** For admin-only responses; the email must not reach any other endpoint. */
+export function serializeAdminUser(row: UserRecord): AdminUser {
+  return { ...serializeUser(row), email: row.email }
+}
+
 export function serializeSession(row: UserSessionRecord, currentSessionId?: string): UserSessionDto {
   return {
     id: row.id,
@@ -132,15 +137,22 @@ export function serializeSession(row: UserSessionRecord, currentSessionId?: stri
   }
 }
 
+export function createSessionCredentials(): { token: string; tokenHash: string; expiresAt: Date } {
+  const token = generateOpaqueToken()
+  return {
+    token,
+    tokenHash: hashSecret(token),
+    expiresAt: new Date(Date.now() + env.SESSION_TTL_DAYS * 24 * 60 * 60 * 1000)
+  }
+}
+
 export async function issueSession(params: {
   user: UserRecord
   deviceName: string
   platform: string
   clientName: string
 }): Promise<{ token: string; session: UserSessionRecord }> {
-  const token = generateOpaqueToken()
-  const tokenHash = hashSecret(token)
-  const expiresAt = new Date(Date.now() + env.SESSION_TTL_DAYS * 24 * 60 * 60 * 1000)
+  const { token, tokenHash, expiresAt } = createSessionCredentials()
 
   const session = await getAuthStore().createSession({
     userId: params.user.id,

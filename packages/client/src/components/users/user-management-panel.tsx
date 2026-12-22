@@ -26,37 +26,54 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { UserEmailField } from '@/components/users/user-email-field'
 import { errMsg, Field, type Role, RoleSelect } from '@/components/users/user-form-fields'
-import { type AuthUser, useDeleteUser, useUpdateUser } from '@/hooks/use-auth'
+import { type ManagedUser, useDeleteUser, useUpdateUser } from '@/hooks/use-auth'
+import { buildEmailPatch, isValidEmail, UserEmailError } from '@/lib/user-email'
 
 // ─── Edit / password reset ───────────────────────────────────────────────────
 
-function EditUserDialog({ user, isSelf, onClose }: { user: AuthUser; isSelf: boolean; onClose: () => void }) {
+function EditUserDialog({ user, isSelf, onClose }: { user: ManagedUser; isSelf: boolean; onClose: () => void }) {
   const updateUser = useUpdateUser()
   const [displayName, setDisplayName] = useState(user.displayName)
   const [role, setRole] = useState<Role>(user.role)
   const [password, setPassword] = useState('')
-  const revokes = !isSelf && (role !== user.role || password.length > 0)
+  const [email, setEmail] = useState(user.email ?? '')
+  const [emailError, setEmailError] = useState<string | null>(null)
+  const emailPatch = isSelf ? {} : buildEmailPatch(user, role, email)
+  const revokes = !isSelf && (role !== user.role || password.length > 0 || emailPatch.email !== undefined)
+
+  function changeRole(next: Role) {
+    setRole(next)
+    setEmailError(null)
+  }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault()
+    setEmailError(null)
+    if (emailPatch.email && !isValidEmail(emailPatch.email)) {
+      setEmailError('メールアドレスの形式が正しくありません')
+      return
+    }
     try {
       await updateUser.mutateAsync({
         id: user.id,
         displayName: displayName.trim(),
         ...(!isSelf && role !== user.role ? { role } : {}),
-        ...(!isSelf && password.length > 0 ? { password } : {})
+        ...(!isSelf && password.length > 0 ? { password } : {}),
+        ...emailPatch
       })
       toast.success(`「${displayName.trim()}」を更新しました${revokes ? '（セッションを失効しました）' : ''}`)
       onClose()
     } catch (err) {
-      toast.error(errMsg(err, 'ユーザーの更新に失敗しました'))
+      if (err instanceof UserEmailError) setEmailError(err.message)
+      else toast.error(errMsg(err, 'ユーザーの更新に失敗しました'))
     }
   }
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className='sm:max-w-md'>
+      <DialogContent className='max-h-[90dvh] overflow-y-auto sm:max-w-md'>
         <DialogHeader>
           <DialogTitle>ユーザーを編集</DialogTitle>
           <DialogDescription className='font-mono'>@{user.username}</DialogDescription>
@@ -67,6 +84,7 @@ function EditUserDialog({ user, isSelf, onClose }: { user: AuthUser; isSelf: boo
               id='edit-user-display'
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
+              maxLength={80}
               required
             />
           </Field>
@@ -74,17 +92,27 @@ function EditUserDialog({ user, isSelf, onClose }: { user: AuthUser; isSelf: boo
             {isSelf ? (
               <Input id='edit-user-role' value='管理者' disabled />
             ) : (
-              <RoleSelect id='edit-user-role' value={role} onChange={setRole} />
+              <RoleSelect id='edit-user-role' value={role} onChange={changeRole} />
             )}
           </Field>
           {isSelf ? (
             // Resetting your own password here would revoke this browser's session
             // while it still looked signed in; the account tab handles it safely.
             <p className='text-footnote text-muted-foreground'>
-              自分のパスワードは「マイアカウント」タブから変更してください。
+              自分のパスワードは「マイアカウント」タブから変更してください。管理者はメールでサインインできません。
             </p>
           ) : (
             <>
+              <UserEmailField
+                user={user}
+                role={role}
+                value={email}
+                error={emailError}
+                onChange={(value) => {
+                  setEmail(value)
+                  setEmailError(null)
+                }}
+              />
               <Field id='edit-user-password' label='パスワードをリセット（任意・8文字以上）'>
                 <Input
                   id='edit-user-password'
@@ -93,12 +121,13 @@ function EditUserDialog({ user, isSelf, onClose }: { user: AuthUser; isSelf: boo
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   minLength={password.length > 0 ? 8 : undefined}
+                  maxLength={128}
                   autoComplete='new-password'
                 />
               </Field>
               <p className='rounded-md bg-muted/60 px-3 py-2 text-footnote text-muted-foreground'>
-                権限の変更・パスワードのリセットを行うと、このユーザーの全デバイス（Apple TV / iPhone / Web
-                など）のセッションが即時失効し、再サインインが必要になります。
+                権限・メールアドレスの変更や解除、パスワードのリセットを行うと、このユーザーの全デバイス（Apple TV /
+                iPhone / Web など）のセッションが即時失効し、再サインインが必要になります。
               </p>
             </>
           )}
@@ -118,7 +147,7 @@ function EditUserDialog({ user, isSelf, onClose }: { user: AuthUser; isSelf: boo
 
 // ─── Row & list ──────────────────────────────────────────────────────────────
 
-function UserRow({ user, isSelf, onEdit }: { user: AuthUser; isSelf: boolean; onEdit: () => void }) {
+function UserRow({ user, isSelf, onEdit }: { user: ManagedUser; isSelf: boolean; onEdit: () => void }) {
   const updateUser = useUpdateUser()
   const deleteUser = useDeleteUser()
 
@@ -184,7 +213,7 @@ function UserRow({ user, isSelf, onEdit }: { user: AuthUser; isSelf: boolean; on
             variant='ghost'
             size='icon-sm'
             aria-label={`${user.displayName} を編集`}
-            title={isSelf ? '編集' : '編集 / パスワードリセット'}
+            title={isSelf ? '編集' : '編集 / メールアドレス / パスワードリセット'}
             onClick={onEdit}
           >
             <Pencil className='size-4 text-muted-foreground' />
@@ -246,14 +275,14 @@ function UserRow({ user, isSelf, onEdit }: { user: AuthUser; isSelf: boolean; on
 }
 
 interface UserManagementPanelProps {
-  users: AuthUser[]
+  users: ManagedUser[]
   currentUserId: string | undefined
   isPending: boolean
   isError: boolean
 }
 
 export function UserManagementPanel({ users, currentUserId, isPending, isError }: UserManagementPanelProps) {
-  const [editing, setEditing] = useState<AuthUser | null>(null)
+  const [editing, setEditing] = useState<ManagedUser | null>(null)
 
   return (
     <>

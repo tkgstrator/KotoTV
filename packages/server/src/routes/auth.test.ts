@@ -1,14 +1,17 @@
-import { afterAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { app } from '@server/app'
 import { resetRateLimitsForTests } from '@server/lib/rate-limit'
+import { issueSession } from '@server/services/auth-service'
 import {
   type AuthStore,
+  planUserUpdate,
   type QuickConnectRecord,
   setAuthStoreForTests,
   type UserRecord,
   type UserSessionRecord
 } from '@server/services/auth-store'
+import { streamManager } from '@server/services/stream-manager'
 
 export function createInMemoryAuthStore(): AuthStore {
   const users = new Map<string, UserRecord>()
@@ -46,6 +49,7 @@ export function createInMemoryAuthStore(): AuthStore {
         username: input.username,
         displayName: input.displayName,
         passwordHash: input.passwordHash,
+        email: null,
         role: 'admin',
         disabled: false,
         createdAt: now,
@@ -61,6 +65,7 @@ export function createInMemoryAuthStore(): AuthStore {
         username: input.username,
         displayName: input.displayName,
         passwordHash: input.passwordHash,
+        email: null,
         role: input.role,
         disabled: false,
         createdAt: now,
@@ -81,9 +86,19 @@ export function createInMemoryAuthStore(): AuthStore {
         }
         if (activeAdmins <= 1) return { ok: false, reason: 'last_admin' }
       }
-      const updated: UserRecord = { ...existing, ...patch, updatedAt: new Date() }
+      const plan = planUserUpdate(existing, patch)
+      if (!plan) return { ok: false, reason: 'email_not_allowed' }
+      if (plan.data.email && [...users.values()].some((u) => u.id !== id && u.email === plan.data.email)) {
+        return { ok: false, reason: 'email_taken' }
+      }
+      const updated: UserRecord = { ...existing, ...plan.data, updatedAt: new Date() }
       users.set(id, updated)
-      return { ok: true, value: updated }
+      if (plan.revokeAccess) {
+        for (const [sid, s] of sessions) {
+          if (s.userId === id && s.revokedAt === null) sessions.set(sid, { ...s, revokedAt: new Date() })
+        }
+      }
+      return { ok: true, value: updated, accessRevoked: plan.revokeAccess }
     },
     async deleteUserAtomic(id) {
       const existing = users.get(id)
@@ -143,13 +158,6 @@ export function createInMemoryAuthStore(): AuthStore {
     async revokeSession(id, now) {
       const existing = sessions.get(id)
       if (existing) sessions.set(id, { ...existing, revokedAt: now })
-    },
-    async revokeAllSessionsForUser(userId, now) {
-      for (const [sid, s] of sessions) {
-        if (s.userId === userId && s.revokedAt === null) {
-          sessions.set(sid, { ...s, revokedAt: now })
-        }
-      }
     },
 
     async countPendingQuickConnects(now) {
@@ -557,5 +565,40 @@ describe('/api/auth and /api/users', () => {
       headers: { Authorization: `Bearer ${rotated.token}` }
     })
     expect(newMe.status).toBe(200)
+  })
+
+  test('a sign-in right after the password update survives, while old sessions and stream leases are revoked', async () => {
+    const store = createInMemoryAuthStore()
+    setAuthStoreForTests(store)
+    const { token: oldToken, user } = await setupAdmin()
+
+    // Sign in from another device between the update and the rest of the handler.
+    let concurrentToken = ''
+    const update = store.updateUserAtomic
+    store.updateUserAtomic = async (id, patch) => {
+      const result = await update(id, patch)
+      if (result.ok) {
+        const device = { deviceName: 'iPad', platform: 'iPadOS', clientName: 'KotoTV Apple' }
+        concurrentToken = (await issueSession({ user: result.value, ...device })).token
+      }
+      return result
+    }
+    const leaseSpy = spyOn(streamManager, 'revokeUserLeases')
+    try {
+      const res = await app.request('/api/auth/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${oldToken}` },
+        body: JSON.stringify({ currentPassword: 'super-secret-password', newPassword: 'brand-new-password-789' })
+      })
+      expect(res.status).toBe(200)
+      expect(leaseSpy).toHaveBeenCalledWith(user.id)
+    } finally {
+      leaseSpy.mockRestore()
+    }
+
+    const meStatus = async (token: string) =>
+      (await app.request('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } })).status
+    expect(await meStatus(oldToken)).toBe(401)
+    expect(await meStatus(concurrentToken)).toBe(200)
   })
 })
