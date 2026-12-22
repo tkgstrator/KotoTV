@@ -90,63 +90,64 @@ async function loadProgramsByChannelId(channelIds: string[], now: number): Promi
   return map
 }
 
-const channelsRoute = new Hono().get('/', zValidator('query', ChannelListQuerySchema), async (c) => {
-  const { type } = c.req.valid('query')
+const channelsRoute = new Hono()
+  .get('/', zValidator('query', ChannelListQuerySchema), async (c) => {
+    const { type } = c.req.valid('query')
 
-  let services: MirakcService[]
-  try {
-    services = await mirakcClient.listServices()
-  } catch (_err) {
-    throw new HTTPException(502, { message: 'mirakc unavailable' })
-  }
-
-  const tvServices = services.filter((s) => s.type === 0x01)
-  const filtered = type ? tvServices.filter((s) => s.channel?.type === type) : tvServices
-
-  const now = Date.now()
-  const channelIds = filtered.map((s) => String(s.id))
-  const programMap = channelIds.length > 0 ? await loadProgramsByChannelId(channelIds, now) : new Map()
-
-  const channels: Channel[] = filtered.map((svc) => {
-    const programs: SlotProgram[] = programMap.get(String(svc.id)) ?? []
-    const { current, next } = pickCurrentAndNext(programs, now)
-
-    return {
-      id: String(svc.id),
-      type: (svc.channel?.type ?? 'GR') as Channel['type'],
-      serviceId: svc.serviceId,
-      networkId: svc.networkId,
-      name: svc.name,
-      channelNumber: svc.channel?.channel ?? '',
-      hasLogo: Boolean(svc.hasLogoData),
-      currentProgram: current
-        ? {
-            id: current.id,
-            title: current.title,
-            startAt: new Date(current.startAtMs).toISOString(),
-            endAt: new Date(current.endAtMs).toISOString(),
-            synopsis: current.synopsis
-          }
-        : null,
-      nextProgram: next
-        ? {
-            id: next.id,
-            title: next.title,
-            startAt: new Date(next.startAtMs).toISOString(),
-            endAt: new Date(next.endAtMs).toISOString(),
-            synopsis: next.synopsis
-          }
-        : null
+    let services: MirakcService[]
+    try {
+      services = await mirakcClient.listServices()
+    } catch (_err) {
+      throw new HTTPException(502, { message: 'mirakc unavailable' })
     }
-  })
 
-  const body = ChannelListResponseSchema.parse({
-    channels,
-    updatedAt: new Date().toISOString()
-  })
+    const tvServices = services.filter((s) => s.type === 0x01)
+    const filtered = type ? tvServices.filter((s) => s.channel?.type === type) : tvServices
 
-  return c.json(body)
-})
+    const now = Date.now()
+    const channelIds = filtered.map((s) => String(s.id))
+    const programMap = channelIds.length > 0 ? await loadProgramsByChannelId(channelIds, now) : new Map()
+
+    const channels: Channel[] = filtered.map((svc) => {
+      const programs: SlotProgram[] = programMap.get(String(svc.id)) ?? []
+      const { current, next } = pickCurrentAndNext(programs, now)
+
+      return {
+        id: String(svc.id),
+        type: (svc.channel?.type ?? 'GR') as Channel['type'],
+        serviceId: svc.serviceId,
+        networkId: svc.networkId,
+        name: svc.name,
+        channelNumber: svc.channel?.channel ?? '',
+        hasLogo: Boolean(svc.hasLogoData),
+        currentProgram: current
+          ? {
+              id: current.id,
+              title: current.title,
+              startAt: new Date(current.startAtMs).toISOString(),
+              endAt: new Date(current.endAtMs).toISOString(),
+              synopsis: current.synopsis
+            }
+          : null,
+        nextProgram: next
+          ? {
+              id: next.id,
+              title: next.title,
+              startAt: new Date(next.startAtMs).toISOString(),
+              endAt: new Date(next.endAtMs).toISOString(),
+              synopsis: next.synopsis
+            }
+          : null
+      }
+    })
+
+    const body = ChannelListResponseSchema.parse({
+      channels,
+      updatedAt: new Date().toISOString()
+    })
+
+    return c.json(body)
+  })
   .get('/:id/logo', async (c) => {
     let channelId: string
     try {

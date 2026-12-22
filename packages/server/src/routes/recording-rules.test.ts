@@ -1,8 +1,10 @@
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test'
-import { app } from '@server/app'
 import { prisma } from '@server/lib/prisma'
+import { setupAdminSession } from '@server/routes/admin-session.fixture'
 
 const RULE_NAME_PREFIX = '__test_rr_route__'
+
+const request = setupAdminSession()
 
 async function cleanup() {
   await prisma.recordingSchedule.deleteMany({
@@ -34,7 +36,7 @@ describe('/api/recording-rules', () => {
   // ---------------------------------------------------------------------------
 
   test('GET / returns empty list', async () => {
-    const res = await app.request('/api/recording-rules')
+    const res = await request('/api/recording-rules')
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body).toMatchObject({ rules: [] })
@@ -58,7 +60,7 @@ describe('/api/recording-rules', () => {
       avoidDuplicates: true
     }
 
-    const res = await app.request('/api/recording-rules', {
+    const res = await request('/api/recording-rules', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -94,7 +96,7 @@ describe('/api/recording-rules', () => {
       avoidDuplicates: false
     }
 
-    const res = await app.request('/api/recording-rules', {
+    const res = await request('/api/recording-rules', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -117,7 +119,7 @@ describe('/api/recording-rules', () => {
       avoidDuplicates: false
     }
 
-    const res = await app.request('/api/recording-rules', {
+    const res = await request('/api/recording-rules', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -131,7 +133,7 @@ describe('/api/recording-rules', () => {
   // ---------------------------------------------------------------------------
 
   test('GET /:id returns 404 for missing rule', async () => {
-    const res = await app.request('/api/recording-rules/00000000-0000-0000-0000-000000000000')
+    const res = await request('/api/recording-rules/00000000-0000-0000-0000-000000000000')
     expect(res.status).toBe(404)
   })
 
@@ -150,7 +152,7 @@ describe('/api/recording-rules', () => {
       }
     })
 
-    const res = await app.request(`/api/recording-rules/${created.id}`)
+    const res = await request(`/api/recording-rules/${created.id}`)
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body.id).toBe(created.id)
@@ -173,7 +175,7 @@ describe('/api/recording-rules', () => {
       }
     })
 
-    const res = await app.request(`/api/recording-rules/${created.id}`, {
+    const res = await request(`/api/recording-rules/${created.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: false })
@@ -188,7 +190,7 @@ describe('/api/recording-rules', () => {
   })
 
   test('PATCH /:id returns 404 for missing rule', async () => {
-    const res = await app.request('/api/recording-rules/00000000-0000-0000-0000-000000000000', {
+    const res = await request('/api/recording-rules/00000000-0000-0000-0000-000000000000', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: false })
@@ -213,12 +215,12 @@ describe('/api/recording-rules', () => {
       }
     })
 
-    const delRes = await app.request(`/api/recording-rules/${created.id}`, {
+    const delRes = await request(`/api/recording-rules/${created.id}`, {
       method: 'DELETE'
     })
     expect(delRes.status).toBe(204)
 
-    const getRes = await app.request(`/api/recording-rules/${created.id}`)
+    const getRes = await request(`/api/recording-rules/${created.id}`)
     expect(getRes.status).toBe(404)
   })
 
@@ -245,7 +247,7 @@ describe('/api/recording-rules', () => {
       }
     })
 
-    await app.request(`/api/recording-rules/${rule.id}`, { method: 'DELETE' })
+    await request(`/api/recording-rules/${rule.id}`, { method: 'DELETE' })
 
     const updated = await prisma.recordingSchedule.findUnique({ where: { id: schedule.id } })
     expect(updated?.ruleId).toBeNull()
@@ -294,7 +296,7 @@ describe('/api/recording-rules', () => {
       await prisma.program.upsert({ where: { id: p.id }, update: p, create: p })
     }
 
-    const res = await app.request('/api/recording-rules/preview', {
+    const res = await request('/api/recording-rules/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -325,7 +327,7 @@ describe('/api/recording-rules', () => {
   })
 
   test('POST /preview with invalid regex returns 400', async () => {
-    const res = await app.request('/api/recording-rules/preview', {
+    const res = await request('/api/recording-rules/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

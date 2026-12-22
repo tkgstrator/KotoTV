@@ -31,9 +31,7 @@ const MAX_BLOCK_WAIT_MS = 6_000
 const DEFAULT_TIMESCALE = 15360
 
 function readUint32BE(buf: Uint8Array, offset: number): number {
-  return (
-    ((buf[offset]! << 24) | (buf[offset + 1]! << 16) | (buf[offset + 2]! << 8) | buf[offset + 3]!) >>> 0
-  )
+  return ((buf[offset]! << 24) | (buf[offset + 1]! << 16) | (buf[offset + 2]! << 8) | buf[offset + 3]!) >>> 0
 }
 
 function readBoxType(buf: Uint8Array, offset: number): string {
@@ -187,7 +185,8 @@ function inspectMoof(
             durationSec = totalTicks / videoTimescale
           }
 
-          const effectiveFirstFlags = firstSampleFlags ?? firstEntryFlags ?? (hasDefaultFlags ? defaultSampleFlags : null)
+          const effectiveFirstFlags =
+            firstSampleFlags ?? firstEntryFlags ?? (hasDefaultFlags ? defaultSampleFlags : null)
           if (effectiveFirstFlags !== null) {
             // ISO/IEC 14496-12: bit 16 (0x00010000) is sample_is_non_sync_sample.
             // 0 = sync sample (IDR keyframe).

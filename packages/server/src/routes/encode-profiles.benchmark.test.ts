@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { app } from '@server/app'
 import { prisma } from '@server/lib/prisma'
+import { setupAdminSession } from '@server/routes/admin-session.fixture'
 import { BenchmarkResponseSchema } from '@server/schemas/encode-profile.dto'
+
+const request = setupAdminSession()
 
 // ---------------------------------------------------------------------------
 // Spawn stubbing — same pattern as encode-benchmark.test.ts.
@@ -123,7 +125,7 @@ describe('POST /api/encode-profiles/benchmark', () => {
     const profile = await seedProfile()
     const restore = withSpawnStub(() => fakeProc([progressLine(45.3)], 0))
     try {
-      const res = await app.request('/api/encode-profiles/benchmark', {
+      const res = await request('/api/encode-profiles/benchmark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -155,7 +157,7 @@ describe('POST /api/encode-profiles/benchmark', () => {
   test('returns 200 with BenchmarkResponse shape when no profileId supplied', async () => {
     const restore = withSpawnStub(() => fakeProc([progressLine(45.3)], 0))
     try {
-      const res = await app.request('/api/encode-profiles/benchmark', {
+      const res = await request('/api/encode-profiles/benchmark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -212,7 +214,7 @@ describe('POST /api/encode-profiles/benchmark', () => {
       })
       await new Promise((r) => setTimeout(r, 0))
 
-      const res = await app.request('/api/encode-profiles/benchmark', {
+      const res = await request('/api/encode-profiles/benchmark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -240,7 +242,7 @@ describe('POST /api/encode-profiles/benchmark', () => {
   })
 
   test('returns 400 when hwAccel has an invalid enum value', async () => {
-    const res = await app.request('/api/encode-profiles/benchmark', {
+    const res = await request('/api/encode-profiles/benchmark', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -269,7 +271,7 @@ describe('Intel QSV / AMD AMF encoder combinations', () => {
   })
 
   async function postProfile(hwAccel: string, codec: string) {
-    return app.request('/api/encode-profiles', {
+    return request('/api/encode-profiles', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: `hw-${hwAccel}-${codec}`, hwAccel, codec })
@@ -277,7 +279,7 @@ describe('Intel QSV / AMD AMF encoder combinations', () => {
   }
 
   async function patchProfile(id: string, body: Record<string, string>) {
-    return app.request(`/api/encode-profiles/${id}`, {
+    return request(`/api/encode-profiles/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
@@ -355,7 +357,7 @@ describe('Intel QSV / AMD AMF encoder combinations', () => {
     test(`POST /benchmark succeeds and persists hwAccel=${hwAccel}`, async () => {
       const restore = withSpawnStub(() => fakeProc([progressLine(45.3)], 0))
       try {
-        const res = await app.request('/api/encode-profiles/benchmark', {
+        const res = await request('/api/encode-profiles/benchmark', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ codec: 'avc', hwAccel, mode: 'advanced', rateControl: 'vbr', bitrateKbps: 4000 })
@@ -384,7 +386,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
   })
 
   test('returns 200 with empty items array when table is empty', async () => {
-    const res = await app.request('/api/encode-profiles/benchmark/history')
+    const res = await request('/api/encode-profiles/benchmark/history')
 
     expect(res.status).toBe(200)
     const body = await res.json()
@@ -396,7 +398,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
     await seedBenchmarkLog({ profileId: profile.id })
 
     try {
-      const res = await app.request('/api/encode-profiles/benchmark/history')
+      const res = await request('/api/encode-profiles/benchmark/history')
 
       expect(res.status).toBe(200)
       const body = await res.json()
@@ -411,7 +413,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
   test('returns null profileId and profileName when no profile linked', async () => {
     await seedBenchmarkLog()
 
-    const res = await app.request('/api/encode-profiles/benchmark/history')
+    const res = await request('/api/encode-profiles/benchmark/history')
 
     expect(res.status).toBe(200)
     const body = await res.json()
@@ -427,7 +429,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
     // Delete the profile — FK onDelete: SetNull should null out profile_id in bench row.
     await prisma.encodeProfile.delete({ where: { id: profile.id } })
 
-    const res = await app.request('/api/encode-profiles/benchmark/history')
+    const res = await request('/api/encode-profiles/benchmark/history')
 
     expect(res.status).toBe(200)
     const body = await res.json()
@@ -443,7 +445,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
     await seedBenchmarkLog({ profileId: profile.id })
 
     try {
-      const res = await app.request('/api/encode-profiles/benchmark/history')
+      const res = await request('/api/encode-profiles/benchmark/history')
 
       expect(res.status).toBe(200)
       const body = await res.json()
@@ -463,7 +465,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
     await seedBenchmarkLog({ createdAt: new Date(now - 1000) })
     await seedBenchmarkLog({ createdAt: new Date(now) })
 
-    const res = await app.request('/api/encode-profiles/benchmark/history')
+    const res = await request('/api/encode-profiles/benchmark/history')
 
     expect(res.status).toBe(200)
     const body = await res.json()
@@ -483,7 +485,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
       data: Array.from({ length: 149 }, (_, i) => ({ ...base, createdAt: new Date(now - (i + 1) * 1000) }))
     })
 
-    const res = await app.request('/api/encode-profiles/benchmark/history')
+    const res = await request('/api/encode-profiles/benchmark/history')
 
     expect(res.status).toBe(200)
     const body = await res.json()
