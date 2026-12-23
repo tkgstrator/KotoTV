@@ -1,10 +1,14 @@
 # KotoTV
 
-自宅のチューナーに繋がっているテレビを、外出先のスマホからでも「開いたら映ってる」体験にするための Web アプリです。
+自宅のチューナーに繋がっているテレビを、外出先のスマホやテレビアプリからでも「開いたら映ってる」体験にするための配信・録画サーバーおよび Web 管理コンソールです。
+
+- **視聴体験（ライブ・EPG・録画・追っかけ再生）**: Apple 端末などのネイティブクライアントからサーバー API 経由で利用します。
+- **管理体験（Web UI）**: ブラウザ向け画面はサーバー管理コンソール（稼働監視・録画管理・ユーザー管理・設定）に特化しています。
 
 ## 目次
 
 - [モチベーション](#モチベーション)
+- [構成](#構成)
 - [動作環境](#動作環境)
   - [サポートするブラウザ](#サポートするブラウザ)
 - [備考・注意事項](#備考注意事項)
@@ -14,6 +18,8 @@
     - [ライブ配信方式と遅延目安](#ライブ配信方式と遅延目安)
     - [番組表（EPG）](#番組表epg)
     - [録画](#録画)
+    - [管理画面](#管理画面)
+    - [認証](#認証)
     - [アプリ設定](#アプリ設定)
   - [セットアップ](#セットアップ)
 - [開発者向け](#開発者向け)
@@ -25,67 +31,56 @@
 
 ## モチベーション
 
-Netflix や AbemaTV のように、**アプリを開いた瞬間に映像が流れ始める** 体験を、地上波・BS・CS のテレビ放送にも持ち込みたい ── それが KotoTV の出発点です。
+Netflix や AbemaTV のように、**アプリを開いた瞬間に映像が流れ始める**体験を地上波・BS・CS のテレビ放送にも持ち込むことが KotoTV の出発点です。
 
-そのために大切にしていること：
+- **サッと見て、それで終わり** — テレビはタイムラインではないため、通知やランキングで呼び戻す仕組みは入れません。
+- **外出先でも家と変わらず見られること** — 回線状況に合わせた画質・映像形式・ハードウェアトランスコードを裏側で処理します。
+- **仕組みを意識させないこと** — チューナーの空き状況やコーデックを意識せずに使える設計を目指しています。
+- **テレビの大画面まで見据えること** — Apple TV / Fire TV のリモコン操作に対応しやすいクライアント分離構成を採っています。
 
-- **サッと見て、それで終わり** ── テレビはタイムラインではないので、通知やランキングで呼び戻すような仕組みは入れていません。
-- **外出先でも家と変わらず見られること** ── 細い回線でも止まらないよう、画質や映像形式の調整を裏側で自動的に行っています。
-- **仕組みを意識させないこと** ── チューナーが空いてるかとか、コーデックが何とか、そういうことを意識せずに使える設計にしています。
-- **いずれテレビの大画面でも使えること** ── Apple TV / Fire TV でリモコン操作できるような画面構成を、今のうちから意識しています。
+## 構成
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/server-architecture-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/server-architecture.png">
+  <img alt="KotoTV サーバー構成図" src="docs/server-architecture.png">
+</picture>
+
+- HTML 版: [`docs/server-architecture.html`](docs/server-architecture.html)
+- **チューナー / EPG（Mirakc）**: DVB や `px4_drv` 等から放送波を受信し、REST API と SSE（`/events`）でサーバーへ供給します。
+- **バックエンドサーバー（`packages/server`）**: Bun + Hono + Prisma + FFmpeg で構成され、ライブ配信（4 方式）、録画・自動予約、追っかけ再生、録画後自動エンコード、認証、Webhook 通知を担います。
+- **データベース（PostgreSQL 17）**: EPG キャッシュ、録画・予約・ルール、エンコードプロファイル / ジョブ、ユーザー・セッション・視聴履歴を保存します。
+- **Web 管理コンソール（`packages/client`）**: React 19 + shadcn/ui 製の管理画面です。動画プレイヤーは持たず、サーバー運用と録画・ユーザー管理に専念します。
+- **ネイティブクライアント**: ライブ視聴・番組表・録画視聴・追っかけ再生はサーバー API 経由でネイティブクライアントから利用します。
 
 ## 動作環境
 
-- **Docker / Docker Compose が動くこと** ── インストール方法は Docker Compose による起動のみをサポートしています。素の Linux やベアメタル環境へのインストールはサポート対象外です。
-- **Mirakc が必須** ── バックエンドのチューナー管理は Mirakc に一本化しています。Mirakurun や EPGStation を直接の依存にはしていません（Mirakc 経由での連携は可能です）。
-- **HW エンコーダ推奨** ── 実用的な速度でトランスコードするために、NVIDIA GPU (**CUDA / NVENC**) もしくは Intel CPU 内蔵 GPU (**QSV**) の利用を推奨しています。ソフトウェアエンコードでも動きますが、同時視聴や高解像度配信には現実的ではありません。
-- **チューナー** ── Mirakc が対応している DVB デバイス、もしくは PX-W3U4 などの USB チューナー。
+- **Docker / Docker Compose（必須）**: 本番・実運用は Docker Compose のみサポートします。ベアメタル / 素の Linux への直接インストールはサポート対象外です。
+- **Mirakc（必須）**: チューナー・EPG 管理は Mirakc に一本化しています。Mirakurun・EPGStation への直接対応および EDCB 対応はありません（Mirakc 経由の連携は可）。
+- **ハードウェアエンコーダ（推奨）**: **NVIDIA NVENC** / **Intel QSV** / **VA-API**（Mesa / AMD / Intel）/ **AMD AMF** に対応します。ソフトウェアエンコード（`none`）でも動作しますが、同時視聴や高解像度配信には HW エンコーダを推奨します。
+- **チューナー**: Mirakc が対応する DVB デバイス、または PX-W3U4 / PX-MLT8PE などの USB / PCIe チューナー。
 
 ### サポートするブラウザ
 
-スマートフォンでの視聴を第一に想定しているため、モバイルブラウザの動作確認を優先しています。
+Web UI は**サーバー管理コンソール**として提供しています（ブラウザ上での動画再生は行いません）。
 
 | ブラウザ | バージョン | 備考 |
-|---------|-----------|------|
-| Safari (iOS) | 16 以降 | 主要ターゲット。HEVC 再生対応 |
-| Chrome (Android) | 最新版 | 主要ターゲット。VP9 再生対応 |
-| Chrome / Edge (Windows / macOS) | 最新版 | 動作確認対象 |
-| Safari (macOS) | 最新版 | 動作確認対象 |
-| Firefox | 最新版 | 動作はするが AVC フォールバック中心 |
-| Internet Explorer | ── | 対応しません |
+| :--- | :--- | :--- |
+| Chrome / Edge (Windows / macOS / Android) | 最新版 | 管理コンソール動作確認対象 |
+| Safari (macOS / iOS) | 16 以降（最新版推奨） | 管理コンソール動作確認対象 |
+| Firefox | 最新版 | 基本動作対象 |
+| Internet Explorer | — | 非対応 |
 
-- いずれも最新版の利用を推奨します。古いバージョンでは hls.js が動作しない場合があります。
-- デスクトップ向けアプリ版の配布予定はありません。
+- いずれも最新版の利用を推奨します（管理コンソールは PWA インストール対応）。
+- デスクトップ向け専用 Web ラッパーアプリ版の配布予定はありません。
 
 ## 備考・注意事項
 
-**まだ開発中のプロジェクトであり、動作保証ができる状態ではありません。**
-
-- 現時点では Phase 6（品質改善）の仕上げが進行中です。主要機能（ライブ視聴・EPG・録画・録画視聴）は実装済みです。
-- 詳しい進捗は [実装状況](#実装状況) を参照してください。
-
-**スマートフォンでの視聴を第一に想定しています。**
-
-- PC のブラウザでも動作しますが、UI レイアウトはスマホ縦画面を基準に最適化しています。
-- タブレットや PC など大きな画面では、余白が多く感じられる場合があります。
-
-**バックエンドは Mirakc に一本化しています。**
-
-- Mirakurun や EPGStation への直接対応は行っていません（Mirakc 経由での連携は可能です）。
-- EDCB には対応していません。
-
-**ハードウェアエンコードが使えない環境では、実用的な動作は期待できません。**
-
-- ソフトウェアエンコードでも再生自体は可能ですが、同時視聴や高解像度配信では速度が追いつかないことがあります。
-- NVIDIA GPU (CUDA / NVENC) もしくは Intel CPU 内蔵 GPU (QSV) の利用を推奨します。
-
-**今後、開発の過程で設定ファイルの項目や API の仕様が大きく変わる可能性があります。**
-
-- アップデート時には、`.env` や `compose.yaml` の変更点を確認することをおすすめします。
-
-**不具合報告・フィードバック・Pull Request は歓迎しています。**
-
-- バグを見つけた場合は、Issue からお知らせください。
+- **開発中のプロジェクト**: 動作保証できる状態ではありません。今後の開発で `.env`・`compose.yaml`・API 仕様が大きく変わる可能性があるため、アップデート時は変更点を確認してください（進捗は [実装状況](#実装状況) を参照）。
+- **Web UI と視聴クライアントの分離**: Web UI（`packages/client`）は管理コンソール専用で、動画プレイヤー（`hls.js` / `mpegts.js`）は搭載していません。ライブ・録画視聴はネイティブクライアントから行います。
+- **Mirakc 一本化**: Mirakurun / EPGStation への直接対応および EDCB 対応は行っていません（Mirakc 経由での連携は可能）。
+- **ハードウェアエンコード推奨**: CPU エンコードでも動作自体は可能ですが、同時視聴や高解像度配信・録画後エンコードでは速度が追いつかない場合があります。
+- **フィードバック歓迎**: 不具合報告・改善提案・Pull Request は Issue / PR からお知らせください。
 
 ---
 
@@ -95,64 +90,105 @@ Netflix や AbemaTV のように、**アプリを開いた瞬間に映像が流�
 
 #### 視聴
 
+視聴機能はバックエンド API として提供され、ネイティブクライアントから利用します。
+
 - [x] チャンネル一覧（地上波 / BS / CS）
-- [x] ライブ視聴（HLS / 低遅延 HLS / LL-HLS / MPEG-TS 直接配信の 4 方式切替）
-- [x] HW アクセラレーション（NVENC / QSV / VAAPI）での同時視聴最適化
-- [ ] avc / hevc / vp9 の 3 コーデック自動選択（iOS Safari / モダンブラウザ / 互換）
-- [x] 低遅延モード（1 秒 HLS / インメモリ fMP4 LL-HLS / KonomiTV 相当 MPEG-TS 直接配信）
+- [x] ライブ配信（HLS / 低遅延 HLS / LL-HLS / MPEG-TS 直接配信の 4 方式切替）
+- [x] ライブ出力設定（`avc` / `hevc`、3 画質 `low` / `mid` / `high`、マルチ音声・デュアルモノ切替）
+- [x] HW アクセラレーション（NVENC / QSV / VA-API / AMF）と同一条件セッション共有・アイドル自動停止
+- [x] 録画視聴 API（VOD HLS 永続キャッシュ・シーク）、放送中番組の追っかけ再生、ユーザー別視聴履歴・レジューム位置同期
+- [ ] クライアント側での `avc` / `hevc` / `vp9` 自動最適選択
 
 #### ライブ配信方式と遅延目安
 
-設定画面およびライブプレイヤー画面から、回線環境や用途に応じて **4 つの配信方式** を切り替えられます。遅延目安はチューナー受信〜HW エンコード〜クライアント描画までの合計目安です（既定: `hls-low`）。
+回線環境や用途に応じて **4 つの配信方式** を切り替えられます（サーバー API の既定は `hls`、クライアント側で方式指定が可能）。遅延目安はチューナー受信〜HW エンコード〜クライアント描画までの合計です。
 
-| 方式 (`mode`) | サーバー側パイプライン | クライアント実装 (Web / Apple) | 遅延目安 | 再生開始目安 | 特徴・トレードオフ |
+| 方式 (`mode`) | サーバー側パイプライン | クライアント実装・対応例 | 遅延目安 | 再生開始目安 | 特徴・トレードオフ |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`hls`**（標準） | 2 秒 MPEG-TS セグメント HLS（ディスク出力） | Web: `hls.js`<br>Apple: `AVPlayer`（4.0s バッファ） | **約 6〜10 秒** | 約 4〜5 秒 | 最も安定。不安定なモバイル回線向け |
-| **`hls-low`**（低遅延） | 1 秒 MPEG-TS セグメント + `-bf 0` + 即時フラッシュ | Web: `hls.js` 低遅延設定<br>Apple: `AVPlayer`（1.5s バッファ + 1.06x 追従） | **約 3〜5 秒** | 約 2.5〜3 秒 | 互換性・安定性・低遅延のバランス型（既定） |
-| **`ll-hls`**（超低遅延） | FFmpeg fMP4 (`pipe:1`) → インメモリ `LlHlsMuxer`<br>0.33 秒 `#EXT-X-PART` + `#EXT-X-PRELOAD-HINT` + `_HLS_msn`/`_HLS_part` ブロッキングリロード | Web: `hls.js` (`lowLatencyMode`)<br>Apple: `AVPlayer` 標準 LL-HLS（`PART-HOLD-BACK` 追従） | **約 1.5〜3 秒** | 約 2.5〜3 秒 | ディスク I/O なし。Apple 標準の AirPlay / PiP にも対応しつつ低遅延 |
-| **`mpegts`**（最小バッファ） | FFmpeg MPEG-TS (`pipe:1`, 1 秒 GOP, `-bf 0`) → インメモリ `MpegtsHub` HTTP 直接配信 | Web: `mpegts.js` (`liveBufferLatencyChasing`)<br>Apple: 自前 `MPEGTSDemuxer` + `AVSampleBufferDisplayLayer`（0.35s 開始 + 1.06x 追従） | **約 0.8〜1.8 秒** | 約 1.5〜2 秒 | KonomiTV 相当の最小遅延。Apple 側は AirPlay 動画転送のみ非対応 |
+| **`hls`**（標準・API 既定） | 2 秒セグメント HLS（AVC は MPEG-TS / HEVC は fMP4、tmpfs 出力） | Apple `AVPlayer`（4.0s バッファ）ほか一般 HLS クライアント | **約 6〜10 秒** | 約 4〜5 秒 | 最も安定。不安定なモバイル回線向け |
+| **`hls-low`**（低遅延） | 1 秒セグメント + `-bf 0` + 即時フラッシュ（tmpfs 出力） | Apple `AVPlayer`（1.5s バッファ + 1.06x 追従）ほか低遅延 HLS クライアント | **約 3〜5 秒** | 約 2.5〜3 秒 | 互換性・安定性・低遅延のバランス型 |
+| **`ll-hls`**（超低遅延） | FFmpeg fMP4 (`pipe:1`) → インメモリ `LlHlsMuxer`<br>0.33 秒 `#EXT-X-PART` + `#EXT-X-PRELOAD-HINT` + `_HLS_msn`/`_HLS_part` ブロッキングリロード | Apple `AVPlayer` 標準 LL-HLS（`PART-HOLD-BACK` 追従） | **約 1.5〜3 秒** | 約 2.5〜3 秒 | ディスク I/O なし。AirPlay / PiP 対応と低遅延を両立 |
+| **`mpegts`**（最小バッファ） | FFmpeg MPEG-TS (`pipe:1`, 1 秒 GOP, `-bf 0`) → インメモリ `MpegtsHub` HTTP 直接配信 | Apple 自前 `MPEGTSDemuxer` + `AVSampleBufferDisplayLayer`（0.35s 開始 + 1.06x 追従） | **約 0.8〜1.8 秒** | 約 1.5〜2 秒 | 最小遅延。Apple 側は AirPlay 動画転送のみ非対応 |
 
-> ※ 遅延はネットワーク環境・エンコーダ（NVENC/QSV/VAAPI vs CPU）・端末負荷により前後します。各クライアントのバッファ追従ループにより、一時的な通信揺らぎで遅延が膨らんでも自動でライブ端へ戻ります。
+> ※ 遅延はネットワーク環境・エンコーダ（HW vs CPU）・端末負荷により前後します。クライアント側のバッファ追従により、一時的な通信揺らぎで遅延が膨らんでもライブ端へ戻ります。
 
 #### 番組表（EPG）
 
-- [x] EPG 画面のスケルトン
-- [x] 仮想スクロールによる高速描画
-- [ ] 番組詳細モーダル → そのままライブへ遷移
-- [ ] ジャンル / キーワード検索
+- [x] Mirakc SSE（`GET /events`）によるリアルタイム更新 + 15 分定期同期
+- [x] PostgreSQL キャッシュによる高速な番組一覧取得 API（最大 14 日間レンジ、キャッシュ鮮度切れ時の Mirakc フォールバック）
+- [x] ARIB ジャンル正規化・自動録画ルール向けの条件マッチング
+- [ ] クライアント共通の番組キーワード / ジャンル検索 API
 
 #### 録画
 
-- [x] 録画ルール CRUD UI
-- [x] 録画一覧画面
-- [x] スケジューラによる自動録画実行
-- [x] 放送中番組の即時録画開始＆途中停止（停止時点までを `.ts` として保存）
-- [x] 録画視聴（シーク・倍速）
+- [x] 手動予約・放送中番組の即時録画開始＆途中停止（停止時点までを `.ts` として保存）
+- [x] 自動録画ルール（キーワード / 正規表現、除外ワード、チャンネル・ジャンル・曜日・時間帯、優先度、重複回避、再放送除外、新番組のみ、前後マージン、最新 N 件保持）
+- [x] チューナー競合の自動調停・再起動時のクラッシュ復旧・録画保護フラグ
+- [x] 録画中の MPEG-TS パケット診断（ドロップ / エラー / スクランブル集計・警告）
+- [x] サムネイル自動生成・認証付き Range ダウンロード（`.ts` / `.mp4`）
+- [x] 録画後自動エンコードキュー（`avc` / `hevc` / `vp9`、即時 / アイドル実行、並列数制御、元ファイル削除オプション、ベンチマーク計測）
+- [x] 録画視聴 API（VOD HLS キャッシュ・追っかけ再生・マルチ音声 / デュアルモノ・レジューム位置同期）
+- [x] Webhook 通知（Discord / Slack / 汎用 JSON）
 - [ ] チャプタースキップ
+
+#### 管理画面
+
+ブラウザからアクセスするサーバー管理コンソール（`packages/client`）で、以下の運用操作を行えます。
+
+- **ダッシュボード（`/`）**: Mirakc / FFmpeg / チューナー / PostgreSQL / ディスクの稼働状況、進行中の録画・エンコード、直近録画・今後の予約、クイック予約・Quick Connect 承認
+- **録画管理（`/recordings/*`）**: 録画一覧、録画インスペクタ（メタデータ・TS 診断・音声トラック・保護切替・ダウンロード・手動エンコード・削除）、予約・失敗 / 競合一覧、自動録画ルール CRUD・プレビュー、エンコードキュー管理
+- **ユーザー管理（`/users`）**: ユーザー作成・編集・無効化、接続デバイスセッション一覧・個別失効、Quick Connect（6 桁コード）承認、マイアカウント・パスワード変更
+- **システム設定（`/settings`）**: サブシステム状態・診断ログ閲覧、エンコードプロファイル管理・同時実行数・ベンチマーク履歴、表示テーマ、バージョン確認・更新適用
+
+#### 認証
+
+既定は `AUTH_MODE=auto` です。初回起動時は最初の管理者アカウントを作成するまで API を保護し、作成後から認証を強制します（任意で `SETUP_TOKEN` による初期セットアップ保護や、`AUTH_MODE=required` / `disabled` の切替に対応）。
+
+| 方式 | 既定 | 主な用途 | 設定ガイド |
+| :--- | :--- | :--- | :--- |
+| パスワードログイン | 有効 | 管理コンソール（Cookie + CSRF 保護）・クライアント（Bearer） | 初期セットアップのみ |
+| Quick Connect | 有効（初期設定後） | Apple TV / モバイル端末の 6 桁コードペアリング | 管理コンソール `/users` で承認 |
+| メール OTP ログイン | 無効 | メンバー向け 6 桁コード認証（Cloudflare Email Sending・自動登録オプションあり） | [メール OTP ログインの設定](docs/email-otp.md) |
+| Cloudflare Access ログイン | 無効 | 専用公開ホスト経由のブラウザ認証（PKCE） | [Cloudflare Access ログインの設定](docs/access-login.md) |
 
 #### アプリ設定
 
-- [x] デフォルト画質 / コーデック選択
-- [x] 自動再生・低遅延トグル
-- [x] テーマ切替（ライト / ダーク / システム）
-- [x] PWA オフライン対応
-- [ ] tvOS / FireTV 向けリモコン操作
+- [x] 管理コンソールの表示テーマ切替（ライト / ダーク / システム）
+- [x] 管理コンソールの PWA 対応・バージョン更新通知
+- [x] サーバー側のエンコードプロファイル・同時実行数・ベンチマーク設定
+- [ ] tvOS / Fire TV 向けリモコン操作対応
+- ※ 再生画質・コーデック・ライブ配信方式・音声トラックなどの視聴設定はネイティブクライアント側で管理します。
 
 ### セットアップ
 
+- 起動前に [mirakc の設定](config/mirakc/config.yml) の `tuners` を機器に、`channels` を受信地域に合わせてください。
+- 既定では `/dev/dvb` を使います。別のデバイスを使う場合は [Compose の設定例](compose.example.yaml) を参考に、起動前に `services.mirakc.devices` を変更してください。
+
 ```sh
-# .env.example をコピーして値を埋める
+# .env.example をコピーして環境変数（POSTGRES_PASSWORD など）を設定
 cp .env.example .env
 
 # Docker Compose で mirakc + postgres + app を起動
 docker compose up -d
 ```
 
-ブラウザで `http://localhost:11575` へ。Mirakc 側の DVB デバイスマウント / HW アクセラレーション設定は [`compose.yaml`](compose.yaml) を参照。
+- **初期セットアップ**: 起動後、ブラウザで `http://localhost:11575` を開き、最初の管理者アカウントを作成します。
+- **ハードウェアエンコーダの有効化**: 用途に応じてオーバーレイを重ねて起動します（詳細は [`compose.yaml`](compose.yaml) および各ファイルを参照）。
 
-メンバーがメールの 6 桁コードでログインできるようにする場合は、[メール OTP ログインの設定](docs/email-otp.md) を参照してください（既定では無効）。
+```sh
+# NVIDIA NVENC
+docker compose -f compose.yaml -f compose.nvenc.yaml up -d
 
-Cloudflare Access の認証でブラウザからログインできるようにする場合は、[Cloudflare Access ログインの設定](docs/access-login.md) を参照してください（既定では無効）。
+# Intel QSV
+docker compose -f compose.yaml -f compose.qsv.yaml up -d
+
+# VA-API (Mesa / AMD / Intel)
+docker compose -f compose.yaml -f compose.vaapi.yaml up -d
+```
+
+- **メール OTP ログイン（任意・既定無効）**: メンバーがメールの 6 桁コードでログインできるようにする場合は、[メール OTP ログインの設定](docs/email-otp.md) を参照してください。
+- **Cloudflare Access ログイン（任意・既定無効）**: Cloudflare Access 経由でブラウザログインできるようにする場合は、[Cloudflare Access ログインの設定](docs/access-login.md) を参照してください。
+- **その他の環境変数**: Webhook 通知（`WEBHOOK_*`）・録画後自動エンコード（`ENCODE_*`）・追っかけ再生マージン（`CHASE_*`）・認証ポリシー（`AUTH_MODE` / `SETUP_TOKEN`）等の候補は [`.env.example`](.env.example) を参照してください。なお、[`compose.yaml`](compose.yaml) は `env_file` を使わず `services.app.environment` に明記した変数のみコンテナへ渡す構成のため、未列挙の変数は `.env` に書くだけでは反映されません。利用時は `compose.override.yaml` 等で `services.app.environment` に明示指定してください。
 
 ---
 
@@ -161,58 +197,71 @@ Cloudflare Access の認証でブラウザからログインできるように�
 ### スタック早見表
 
 | 層 | 採用 |
-|----|------|
-| Runtime | Bun |
-| HTTP | Hono + `Bun.serve`、`hc<AppType>` で RPC 型共有 |
-| DB | Postgres 17 + Prisma Migrate |
+| :--- | :--- |
+| Runtime | Bun (`bun` / `bunx`) |
+| Backend / HTTP | Hono + `Bun.serve`（`hc<AppType>` RPC 型共有・Zod・`pino`） |
+| DB | PostgreSQL 17 + Prisma 7（`@prisma/adapter-pg` / Prisma Migrate） |
+| Transcode / Stream | FFmpeg（NVENC / QSV / VA-API / AMF / CPU）、tmpfs HLS・インメモリ LL-HLS / MPEG-TS |
 | Client build | Vite + `@tanstack/router-plugin` + `@tailwindcss/vite` |
-| UI | React 19 + Tailwind v4 + Shadcn/ui |
-| Player | hls.js / mpegts.js |
-| Lint/Format | Biome |
+| Client UI（管理コンソール） | React 19 + TanStack Router / Query + Tailwind CSS v4 + shadcn/ui |
+| Player | ネイティブクライアント側で再生（Web 管理コンソールには非搭載） |
+| Test / Lint / Format | `bun test` / Playwright / Biome / commitlint |
 
-詳細は [`CLAUDE.md`](CLAUDE.md) と [`docs/plans/roadmap.md`](docs/plans/roadmap.md)。
+詳細は [`CLAUDE.md`](CLAUDE.md) と [`docs/plans/roadmap.md`](docs/plans/roadmap.md) を参照してください。
 
 ### 実装状況
 
 | Phase | 内容 | 状態 |
-|-------|------|------|
-| 0 | Bun workspace + 最小 Hono/Vite | ✔ 完了 |
+| :--- | :--- | :--- |
+| 0 | Bun workspace + 最小 Hono / Vite / Docker 基盤 | ✔ 完了 |
 | 1 | チャンネル一覧 + Mirakc 連携 | ✔ 完了 |
-| 2 | ライブ HLS ストリーミング | ✔ 完了 |
-| 3 | EPG 番組表 | ✔ 完了 |
-| 4 | 録画（スケジューラ） | ✔ 完了 |
-| 5 | 録画視聴 | ✔ 完了 |
-| 6 ★ | 仕上げ（PWA / Docker 最適化） | ⏳ 大部分完了 |
+| 2 | ライブ配信（HLS / 低遅延 HLS / LL-HLS / MPEG-TS）+ HW エンコード | ✔ 完了 |
+| 3 | EPG 番組表同期（Mirakc SSE + 定期同期 + DB キャッシュ） | ✔ 完了 |
+| 4 | 録画・自動録画ルール・競合調停・TS 診断・録画後自動エンコード | ✔ 完了 |
+| 5 | 録画視聴 API（VOD HLS キャッシュ・追っかけ再生・レジューム・マルチ音声） | ✔ 完了 |
+| 6 ★ | 仕上げ（認証・管理コンソール特化・Webhook・PWA・Docker 最適化） | ⏳ 進行中 |
 
 ### クイックスタート（devcontainer）
 
 ```sh
-# VS Code で devcontainer 起動 → 以下は全部コンテナ内で実行
+# VS Code で devcontainer を起動し、コンテナ内で実行
+export DATABASE_URL=postgresql://postgres:password@postgres:5432/koto
 bun install
-bunx prisma migrate dev                  # DB = postgres://postgres@postgres:5432/kototv
-bun run --cwd packages/client dev        # Vite:  http://localhost:5173
-bun run --cwd packages/server dev        # Hono:  http://localhost:11575
+bun run --cwd packages/server db:generate
+bun run --cwd packages/server db:migrate
+bun run dev                                # Vite: http://localhost:5173 / Hono: http://localhost:11575
 ```
 
-pgadmin: <http://localhost:8080>（`admin@example.com` / `admin`、接続先は `postgres` / `5432` / `postgres` / `password`）。
+- **環境変数**: `.devcontainer/compose.yaml` では `DATABASE_URL` が未設定のため、初回手順の前に `DATABASE_URL` を設定します（`packages/server` の `db:generate` / `db:migrate` でも参照されるため、シェルへ `export` するか `packages/server/.env` に記載します）。
+- **Mirakc 接続**: devcontainer には `mirakc` コンテナが含まれないため、実放送波を使う場合は別途 Mirakc を用意して `MIRAKC_URL` を設定します（既定: `http://mirakc:40772`）。チューナーなしで簡易動作確認する場合は `MIRAKC_MOCK_STREAM=1` を利用できます。
+- **個別起動**: `bun run --cwd packages/client dev`（Vite）/ `bun run --cwd packages/server dev`（Hono）で個別に起動することも可能です。
+- **検証コマンド**: `bun run typecheck` / `bun run lint` / `bun test`
+- **pgadmin**: <http://localhost:8080>（`admin@example.com` / `admin`、接続先はホスト `postgres` / ポート `5432` / ユーザー `postgres` / パスワード `password` / DB `koto`）
 
 ### ディレクトリ構成
 
-```
+```text
 .
 ├── packages/
-│   ├── shared/                 # 型定義・定数
-│   ├── server/                 # Hono + Prisma + streaming
-│   └── client/                 # Vite + React SPA
-├── docs/plans/                 # roadmap.md + フェーズごとの計画
-├── config/mirakc/config.yml
-├── compose.yaml                # mirakc + postgres + app (prod)
-├── Dockerfile                  # multi-stage (bun + ffmpeg)
+│   ├── server/                     # Hono + Prisma + FFmpeg ストリーミング / 録画 / 認証
+│   └── client/                     # Vite + React 19 サーバー管理コンソール SPA
+├── docs/
+│   ├── server-architecture.html    # サーバー構成図（HTML 版）
+│   ├── email-otp.md                # メール OTP ログイン設定ガイド
+│   ├── access-login.md             # Cloudflare Access ログイン設定ガイド
+│   └── plans/                      # roadmap.md + フェーズごとの計画
+├── config/mirakc/config.yml        # Mirakc 設定テンプレート
+├── tests/                          # Playwright E2E / UX / Visual テスト
+├── compose.yaml                    # mirakc + postgres + app（本番ベース）
+├── compose.{nvenc,qsv,vaapi}.yaml  # HW エンコーダ別オーバーレイ
+├── compose.example.yaml            # チューナーデバイスのオーバーレイ例
+├── Dockerfile                      # multi-stage（bun + ffmpeg + HW_ACCEL 切替）
+├── .env.example                    # 環境変数テンプレート
 ├── biome.json / .commitlintrc.yaml
-├── .claude/                    # agents / skills / settings.json
-└── CLAUDE.md                   # Claude Code からの入口
+├── .github/workflows/              # integration.yaml / deployment.yaml
+└── CLAUDE.md                       # 開発者・AI エージェント向け入口
 ```
 
 ## ライセンス
 
-MIT License — [`LICENSE`](LICENSE) を参照。
+MIT License — Copyright (c) 2026 tkgstrator（[`LICENSE`](LICENSE) を参照）。
