@@ -58,6 +58,7 @@
         "@hono/zod-validator": "^0.7.0",
         "@prisma/adapter-pg": "^7.7.0",
         "@prisma/client": "^7.7.0",
+        "aribb24.js": "2.0.37",
         "dotenv": "^17.4.2",
         "hono": "^4.7.10",
         "jose": "6.3.1",
@@ -611,6 +612,8 @@
     "argparse": ["argparse@2.0.1", "", {}, "sha512-8+9WqebbFzpX9OR+Wa6O29asIogeRMzcGtAINdpMHHyAg10f05aSFVBbcEqGf/PXw1EjAZ+q2/bEBg3DvurK3Q=="],
 
     "aria-hidden": ["aria-hidden@1.2.6", "", { "dependencies": { "tslib": "^2.0.0" } }, "sha512-ik3ZgC9dY/lYVVM++OISsaYDeg1tb0VtP5uL3ouh1koGOaUMDPpbFIei4JkFimWUFPn90sbMNMXQAIVOlnYKJA=="],
+
+    "aribb24.js": ["aribb24.js@2.0.37", "", { "bin": { "ts2ass": "dist/es/runtime/cli/bin/ts2ass.mjs", "ts2b36": "dist/es/runtime/cli/bin/ts2b36.mjs", "ts2sup": "dist/es/runtime/cli/bin/ts2sup.mjs", "ts2imsc": "dist/es/runtime/cli/bin/ts2imsc.mjs", "ts2vobsub": "dist/es/runtime/cli/bin/ts2vobsub.mjs" } }, "sha512-itMVdNS+oG8f3NsDXWGNbNGRHN+SvtvMPFP3Zl4qDP88XliSba89D2yhiH3DNp3xzsdnEFbOqQNW9t+x+Z6XYw=="],
 
     "array-ify": ["array-ify@1.0.0", "", {}, "sha512-c5AMf34bKdvPhQ7tBGhqkgKNUzMr4WUs+WDtC2ZUGOUncbxKMTvqxYctiseW3+L4bA8ec+GcZ6/A/FW4m8ukng=="],
 

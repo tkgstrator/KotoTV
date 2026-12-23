@@ -111,7 +111,7 @@ export function canonicalThumbnailUrl(recordingId: string, versionMs?: number): 
     : `/api/recordings/${recordingId}/thumbnail`
 }
 
-/** Resolve a recording source file to its real path, only if it is a non-empty .ts/.mp4 inside RECORDINGS_DIR. */
+/** Resolve a recording source file to its real path, only if it is a non-empty .ts/.mp4/.mkv inside RECORDINGS_DIR. */
 export function resolveSafeRecordingFilePath(filePath: string): Promise<string | null> {
   return resolveSafeRecordingPath(filePath, { allowedExts: RECORDING_MEDIA_EXT_RE, requireNonEmpty: true })
 }

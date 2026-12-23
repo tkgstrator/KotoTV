@@ -279,5 +279,12 @@ function emitDemotionWebhook(demoted: Array<{ id: string; channelId: string; tit
 
 /** MIME type for a recording file served by GET /api/recordings/:id/file. */
 export function recordingContentType(ext: string): string {
-  return ext.toLowerCase() === 'mp4' ? 'video/mp4' : 'video/mp2t'
+  switch (ext.toLowerCase()) {
+    case 'mp4':
+      return 'video/mp4'
+    case 'mkv':
+      return 'video/x-matroska'
+    default:
+      return 'video/mp2t'
+  }
 }

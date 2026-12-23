@@ -4,6 +4,7 @@
 // by the leader generation captured at claim time. The media lock is never held across FFmpeg.
 
 import { rm, stat } from 'node:fs/promises'
+import { encodeContainer } from '@server/lib/encode-container'
 import {
   buildEncodeJobArgs,
   ENCODE_PROBE_ARGS,
@@ -23,6 +24,7 @@ import { FfprobeError, runFfprobeJson } from '@server/lib/ffprobe'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
 import { RECORDING_MEDIA_EXT_RE, resolveSafeRecordingPath } from '@server/lib/recording-files'
+import { type EncodeSubtitles, prepareEncodeSubtitles } from '@server/services/encode-subtitles'
 import { ABORTED, commitSwap, fail, fencedFor, NOOP, type Outcome } from '@server/services/encode-swap'
 import { emitRecordingEvent } from '@server/services/recording-events'
 import type { EncodeJobStatusValue } from '@server/services/recording-types'
@@ -89,14 +91,17 @@ async function probeOr(filePath: string, signal: AbortSignal, label: string): Pr
   }
 }
 
-async function execute(entry: RunningEntry, deps: EncodeRunnerDeps, meta: Meta, setTemp: (p: string | null) => void) {
+type RunFiles = { setTemp: (p: string | null) => void; setSubtitles: (s: EncodeSubtitles) => void }
+
+async function execute(entry: RunningEntry, deps: EncodeRunnerDeps, meta: Meta, files: RunFiles) {
+  const { setTemp, setSubtitles } = files
   const signal = entry.controller.signal
   const fenced = fencedFor(entry)
   const job = await prisma.encodeJob.findUnique({
     where: { id: entry.jobId },
     include: {
       profile: true,
-      recording: { select: { title: true, status: true, filePath: true, durationSec: true } }
+      recording: { select: { title: true, status: true, filePath: true, originalFilePath: true, durationSec: true } }
     }
   })
   if (!job || job.status !== 'running') return NOOP
@@ -115,8 +120,10 @@ async function execute(entry: RunningEntry, deps: EncodeRunnerDeps, meta: Meta, 
   const source = await probeOr(safeInputPath, signal, 'source')
   if ('kind' in source) return source
   const originalSizeBytes = (await stat(safeInputPath)).size
-  const tempPath = encodeTempOutputPath(safeInputPath, entry.jobId)
-  const preferredFinal = preferredFinalOutputPath(safeInputPath) ?? fallbackFinalOutputPath(safeInputPath, entry.jobId)
+  const container = encodeContainer()
+  const tempPath = encodeTempOutputPath(safeInputPath, entry.jobId, container)
+  const preferredFinal =
+    preferredFinalOutputPath(safeInputPath, container) ?? fallbackFinalOutputPath(safeInputPath, entry.jobId, container)
   setTemp(tempPath)
   const persisted = await prisma.encodeJob.updateMany({
     where: { id: entry.jobId, status: 'running' },
@@ -124,6 +131,12 @@ async function execute(entry: RunningEntry, deps: EncodeRunnerDeps, meta: Meta, 
   })
   if (persisted.count === 0 || !fenced()) return NOOP
   emitJob(entry, 'running', 0)
+
+  const subtitles = await prepareEncodeSubtitles(
+    { container, inputPath: safeInputPath, source, originalPath: rec.originalFilePath },
+    signal
+  )
+  setSubtitles(subtitles)
 
   const totalSec = source.durationSec ?? rec.durationSec
   let lastPct = 0
@@ -151,7 +164,11 @@ async function execute(entry: RunningEntry, deps: EncodeRunnerDeps, meta: Meta, 
   const args = buildEncodeJobArgs({
     inputPath: safeInputPath,
     outputPath: tempPath,
-    profile: profile as EncodeProfileLike
+    profile: profile as EncodeProfileLike,
+    container,
+    audioChannels: source.audioChannels ?? [],
+    embedded: subtitles.embedded,
+    sidecars: subtitles.sidecars
   })
   const { exitCode, stderrTail } = await runProcess(args, signal, onLine)
   await progressChain
@@ -173,13 +190,18 @@ async function execute(entry: RunningEntry, deps: EncodeRunnerDeps, meta: Meta, 
     source,
     output,
     outputSizeBytes: encodedSizeBytes,
-    recordingDurationSec: rec.durationSec
+    recordingDurationSec: rec.durationSec,
+    requireAllAudio: container === 'mkv',
+    expectedSubtitles: subtitles.embedded.length + subtitles.sidecars.length
   })
   if (invalid) return fail(invalid)
+  const keepForSubtitles = job.deleteOriginal && !subtitles.complete
+  if (keepForSubtitles)
+    runLogger.warn({ jobId: entry.jobId }, 'keeping the original: subtitles were not fully converted')
   return commitSwap({
     entry,
     deps,
-    deleteOriginal: job.deleteOriginal,
+    deleteOriginal: job.deleteOriginal && !keepForSubtitles,
     profileId: profile.id,
     sourceDbPath,
     safeInputPath,
@@ -237,10 +259,16 @@ async function settle(entry: RunningEntry, outcome: Outcome, meta: Meta, deps: E
 export async function runEncodeJob(entry: RunningEntry, deps: EncodeRunnerDeps): Promise<void> {
   const meta: Meta = { title: '', profileId: null, profileName: null }
   let tempPath: string | null = null
+  let subtitles: EncodeSubtitles | null = null
   let outcome: Outcome
   try {
-    outcome = await execute(entry, deps, meta, (p) => {
-      tempPath = p
+    outcome = await execute(entry, deps, meta, {
+      setTemp: (p) => {
+        tempPath = p
+      },
+      setSubtitles: (s) => {
+        subtitles = s
+      }
     })
   } catch (err) {
     if (entry.controller.signal.aborted) outcome = ABORTED
@@ -251,6 +279,7 @@ export async function runEncodeJob(entry: RunningEntry, deps: EncodeRunnerDeps):
   }
   // The temp output never survives a non-committed run (preempt / cancel / failure / shutdown).
   if (tempPath) await rm(tempPath, { force: true }).catch(() => {})
+  await (subtitles as EncodeSubtitles | null)?.cleanup()
   try {
     await settle(entry, outcome, meta, deps)
   } catch (err) {

@@ -18,7 +18,7 @@ import type { DeleteRecordingResult } from '@server/services/recording-types'
 import { streamManager } from '@server/services/stream-manager'
 
 const delLogger = logger.child({ module: 'recording-deletion' })
-const TMP_MEDIA_EXT_RE = /\.tmp\.(ts|mp4)$/i
+const TMP_MEDIA_EXT_RE = /\.tmp\.(ts|mp4|mkv)$/i
 
 export type DeletableRecording = {
   id: string

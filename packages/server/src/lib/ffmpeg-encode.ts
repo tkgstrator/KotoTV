@@ -5,6 +5,14 @@
 
 import path from 'node:path'
 import {
+  buildContainerArgs,
+  type ContainerArgsOptions,
+  type EncodeContainer,
+  encodeContainer,
+  type MappedTiming,
+  mappedTiming
+} from '@server/lib/encode-container'
+import {
   buildHwPreInput,
   buildVideoFlags,
   type DbHwAccel,
@@ -26,7 +34,6 @@ export { type DbHwAccel, fromFfmpegHwAccel, toFfmpegHwAccel } from '@server/lib/
  * duplicate frames of 29.97 fps broadcast sources in an archival file encode.
  */
 export const ENCODE_GOP = 60
-export const ENCODE_AUDIO_BITRATE = '192k'
 
 /** Simple-mode presets (mirrors the client settings presets so both modes resolve identically). */
 export const SIMPLE_QUALITY_PRESETS: Record<
@@ -54,7 +61,7 @@ export type EncodeJobArgsOptions = {
   inputPath: string
   outputPath: string
   profile: EncodeProfileLike
-}
+} & Partial<ContainerArgsOptions>
 
 /** Effective rate control for a profile (simple mode resolves through the quality preset). */
 export function resolveRateControl(profile: EncodeProfileLike): {
@@ -97,11 +104,12 @@ function buildVp9Flags(profile: EncodeProfileLike): string[] {
 }
 
 /**
- * FFmpeg args for a post-recording file encode into a faststart MP4 written to `outputPath`
+ * FFmpeg args for a post-recording file encode into a faststart MP4 or an MKV written to `outputPath`
  * (always the temp path; the runner renames it after validation). Progress goes to stdout.
  */
 export function buildEncodeJobArgs(opts: EncodeJobArgsOptions): string[] {
   const { inputPath, outputPath, profile } = opts
+  const parts = buildContainerArgs({ ...opts, container: opts.container ?? encodeContainer() })
   if (profile.codec === 'vp9' && profile.hwAccel === 'amf') {
     throw new Error('unsupported_encoder: amf does not support vp9')
   }
@@ -117,9 +125,9 @@ export function buildEncodeJobArgs(opts: EncodeJobArgsOptions): string[] {
     '-fflags',
     '+discardcorrupt',
     '-i',
-    inputPath
+    inputPath,
+    ...parts.inputs
   ]
-  const mapping = ['-map', '0:v:0', '-map', '0:a?']
 
   let video: string[]
   if (softwareVp9) {
@@ -143,22 +151,11 @@ export function buildEncodeJobArgs(opts: EncodeJobArgsOptions): string[] {
 
   return [
     ...input,
-    ...mapping,
+    ...parts.maps,
     ...video,
     '-g',
     String(ENCODE_GOP),
-    '-c:a',
-    'aac',
-    '-ac',
-    '2',
-    '-b:a',
-    ENCODE_AUDIO_BITRATE,
-    '-max_muxing_queue_size',
-    '1024',
-    '-movflags',
-    '+faststart',
-    '-f',
-    'mp4',
+    ...parts.output,
     '-progress',
     'pipe:1',
     '-nostats',
@@ -174,20 +171,28 @@ function stemOf(mediaPath: string): string {
   return path.basename(mediaPath).replace(RECORDING_MEDIA_EXT_RE, '')
 }
 
-/** In-progress encode output: `<stem>.encode.<job8>.tmp.mp4` next to the source. */
-export function encodeTempOutputPath(inputPath: string, jobId: string): string {
-  return path.join(path.dirname(inputPath), `${stemOf(inputPath)}.encode.${jobId.slice(0, 8)}.tmp.mp4`)
+/** In-progress encode output: `<stem>.encode.<job8>.tmp.<ext>` next to the source. */
+export function encodeTempOutputPath(
+  inputPath: string,
+  jobId: string,
+  ext: EncodeContainer = encodeContainer()
+): string {
+  return path.join(path.dirname(inputPath), `${stemOf(inputPath)}.encode.${jobId.slice(0, 8)}.tmp.${ext}`)
 }
 
-/** Preferred final path `<stem>.mp4`, or null when the source itself is an MP4 (would self-overwrite). */
-export function preferredFinalOutputPath(inputPath: string): string | null {
-  if (/\.mp4$/i.test(inputPath)) return null
-  return path.join(path.dirname(inputPath), `${stemOf(inputPath)}.mp4`)
+/** Preferred final path `<stem>.<ext>`, or null when the source has that extension (would self-overwrite). */
+export function preferredFinalOutputPath(inputPath: string, ext: EncodeContainer = encodeContainer()): string | null {
+  if (path.extname(inputPath).toLowerCase() === `.${ext}`) return null
+  return path.join(path.dirname(inputPath), `${stemOf(inputPath)}.${ext}`)
 }
 
-/** Collision-free final path `<stem>.enc.<job8>.mp4`. */
-export function fallbackFinalOutputPath(inputPath: string, jobId: string): string {
-  return path.join(path.dirname(inputPath), `${stemOf(inputPath)}.enc.${jobId.slice(0, 8)}.mp4`)
+/** Collision-free final path `<stem>.enc.<job8>.<ext>`. */
+export function fallbackFinalOutputPath(
+  inputPath: string,
+  jobId: string,
+  ext: EncodeContainer = encodeContainer()
+): string {
+  return path.join(path.dirname(inputPath), `${stemOf(inputPath)}.enc.${jobId.slice(0, 8)}.${ext}`)
 }
 
 /** `<media>_thumb.jpg` sibling of a recording media file, or null for non-media paths. */
@@ -197,25 +202,40 @@ export function thumbnailPathFor(mediaPath: string): string | null {
 }
 
 /** Matches encode temp outputs swept on boot recovery. */
-export const ENCODE_TEMP_OUTPUT_RE = /\.encode\.[0-9a-f]{8}\.tmp\.mp4$/i
+export const ENCODE_TEMP_OUTPUT_RE = /\.encode\.[0-9a-f]{8}\.tmp\.(mp4|mkv)$/i
 
 // ---------------------------------------------------------------------------
 // Dual-probe validation
 // ---------------------------------------------------------------------------
 
-export type ProbeSummary = { durationSec: number | null; videoStreams: number; audioStreams: number }
+export type ProbeSummary = {
+  durationSec: number | null
+  videoStreams: number
+  audioStreams: number
+  /** Per audio track, 0 when unknown. */
+  audioChannels?: number[]
+  /** Per subtitle track. */
+  subtitleCodecs?: string[]
+} & Partial<MappedTiming>
 
 export function summarizeProbe(json: FfprobeJson): ProbeSummary {
   const raw = Number.parseFloat(json.format?.duration ?? '')
   const streams = Array.isArray(json.streams) ? json.streams : []
+  const audio = streams.filter((s) => s.codec_type === 'audio')
   return {
     durationSec: Number.isFinite(raw) && raw > 0 ? raw : null,
     videoStreams: streams.filter((s) => s.codec_type === 'video').length,
-    audioStreams: streams.filter((s) => s.codec_type === 'audio').length
+    audioStreams: audio.length,
+    ...mappedTiming(json),
+    audioChannels: audio.map((s) => s.channels ?? 0),
+    subtitleCodecs: streams.filter((s) => s.codec_type === 'subtitle').map((s) => s.codec_name ?? '')
   }
 }
 
-export const ENCODE_PROBE_ARGS = ['-show_entries', 'format=duration:stream=codec_type'] as const
+export const ENCODE_PROBE_ARGS = [
+  '-show_entries',
+  'format=duration,start_time:stream=codec_type,codec_name,channels,start_time'
+] as const
 
 /**
  * Validate the encoded output against the source before the destructive swap.
@@ -226,11 +246,16 @@ export function validateEncodedOutput(input: {
   output: ProbeSummary
   outputSizeBytes: number
   recordingDurationSec: number | null
+  /** MKV: every source audio track must be present. */
+  requireAllAudio?: boolean
+  expectedSubtitles?: number
 }): string | null {
   const { source, output, outputSizeBytes, recordingDurationSec } = input
   if (!(outputSizeBytes > 0)) return 'output_empty'
   if (output.videoStreams < 1) return 'output_no_video'
-  if (source.audioStreams > 0 && output.audioStreams < 1) return 'output_audio_missing'
+  const minAudio = input.requireAllAudio ? source.audioStreams : Math.min(1, source.audioStreams)
+  if (output.audioStreams < minAudio) return 'output_audio_missing'
+  if ((output.subtitleCodecs?.length ?? 0) < (input.expectedSubtitles ?? 0)) return 'output_subtitles_missing'
   const outDur = output.durationSec
   if (outDur === null || !Number.isFinite(outDur) || outDur <= 0) return 'output_duration_invalid'
   if (source.durationSec !== null && source.durationSec > 10) {
