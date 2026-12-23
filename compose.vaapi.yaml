@@ -1,13 +1,16 @@
-# ─── VA-API (Mesa / AMD / open-source Intel) overlay ─────────────────────────
+# ─── VA-API (AMD / Intel) overlay ────────────────────────────────────────────
 # Usage:
-#   docker compose -f docker-compose.yml -f compose.vaapi.yaml up
+#   docker compose -f compose.yaml -f compose.vaapi.yaml up -d --build
 #
 # Host requirements:
-#   - /dev/dri present (renderD128 etc.)
-#   - Mesa VA-API drivers installed on the host (mesa-va-drivers / libva)
+#   - /dev/dri present with a render node of a VA-API capable GPU
+#     (the user-space drivers are included in the image)
 #
-# Build the VAAPI image variant before composing:
-#   docker buildx build --build-arg HW_ACCEL=vaapi -t app:vaapi .
+# Settings (.env or shell):
+#   RENDER_GID     Numeric group ID owning the render node:
+#                    stat -c '%g' /dev/dri/renderD128
+#                  Default: 10001, the app's own group (no extra access).
+#   VAAPI_DEVICE   VA-API render node. Default: /dev/dri/renderD128.
 services:
   app:
     build:
@@ -16,5 +19,9 @@ services:
         HW_ACCEL: vaapi
     environment:
       HW_ACCEL_TYPE: vaapi
+      VAAPI_DEVICE: ${VAAPI_DEVICE:-/dev/dri/renderD128}
     devices:
       - /dev/dri:/dev/dri
+    # The app runs as a non-root user, so it needs the render node's group.
+    group_add:
+      - "${RENDER_GID:-10001}"

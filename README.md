@@ -161,8 +161,8 @@ Web UI は**サーバー管理コンソール**として提供しています（
 
 ### セットアップ
 
-- **GHCR 配布版（Linux amd64）** — CI 通過後に `ghcr.io/tkgstrator/kototv` へ公開します。`master` は `latest` と `sha-<短縮SHA>`、`vX.Y.Z` タグは `X.Y.Z` です。NVENC 版は各タグの末尾に `-nvenc` が付きます。
-- **サーバーの更新** — イメージの公開だけでは稼働中のコンテナは更新されません。以下の Compose 構成はローカルビルドを使用します。
+- **GHCR 配布版（Linux amd64）** — CI 通過後に `ghcr.io/tkgstrator/kototv` へ公開します。`master` は `latest` と `sha-<短縮SHA>`、`vX.Y.Z` タグは `X.Y.Z` です。ハードウェアエンコーダ版は各タグの末尾に `-nvenc` / `-qsv` / `-vaapi` / `-nvenc-vaapi` が付きます（利用方法は [GHCR 配布版の利用](#ghcr-配布版の利用) を参照）。
+- **サーバーの更新** — イメージの公開だけでは稼働中のコンテナは更新されません（自動デプロイは行いません）。以下の Compose 構成は、既定ではローカルビルドを使用します。
 
 - 起動前に [mirakc の設定](config/mirakc/config.yml) の `tuners` を機器に、`channels` を受信地域に合わせてください。
 - 既定では `/dev/dvb` を使います。別のデバイスを使う場合は [Compose の設定例](compose.example.yaml) を参考に、起動前に `services.mirakc.devices` を変更してください。
@@ -180,14 +180,84 @@ docker compose up -d
 
 ```sh
 # NVIDIA NVENC
-docker compose -f compose.yaml -f compose.nvenc.yaml up -d
+docker compose -f compose.yaml -f compose.nvenc.yaml up -d --build
 
 # Intel QSV
-docker compose -f compose.yaml -f compose.qsv.yaml up -d
+docker compose -f compose.yaml -f compose.qsv.yaml up -d --build
 
 # VA-API (Mesa / AMD / Intel)
-docker compose -f compose.yaml -f compose.vaapi.yaml up -d
+docker compose -f compose.yaml -f compose.vaapi.yaml up -d --build
+
+# NVENC + VA-API 併用（RENDER_GID と HW_ACCEL_TYPE の設定が必要。下記参照）
+docker compose -f compose.yaml -f compose.nvenc-vaapi.yaml up -d --build
 ```
+
+- **`RENDER_GID` の設定（QSV / VA-API / NVENC + VA-API）**: アプリは非 root ユーザーで動作するため、起動前に `stat -c '%g' /dev/dri/renderD128` でレンダーノードの GID を確認し、`.env` に `RENDER_GID=<表示された値>` を追記してください。QSV / VA-API 単体では未設定でも起動しますが、GPU にアクセスできない場合があります。NVENC + VA-API では必須です。
+- **レンダーノードの変更**: `.env` に QSV は `QSV_DEVICE`（未設定時は自動検出）、VA-API は `VAAPI_DEVICE`（既定 `/dev/dri/renderD128`）を設定します。`RENDER_GID` も同じノードの値にしてください。
+
+#### NVENC と VA-API の併用
+
+NVIDIA GPU と VA-API 対応 GPU（AMD / Intel）を両方使うホスト向けに、両方式を含む `nvenc-vaapi` を用意しています。
+
+```sh
+# イメージだけをビルドする場合（HW_ACCEL_TYPE の既定は nvenc）
+docker build --build-arg HW_ACCEL=nvenc-vaapi -t kototv:nvenc-vaapi .
+
+# Compose でビルド・起動する場合（RENDER_GID は VA-API に使うノードの GID）
+RENDER_GID=$(stat -c '%g' /dev/dri/renderD128) HW_ACCEL_TYPE=nvenc \
+  docker compose -f compose.yaml -f compose.nvenc-vaapi.yaml up -d --build
+```
+
+- `nvidia-container-toolkit` が必要です。`RENDER_GID` は必須で、`.env` に書いても構いません。
+- `HW_ACCEL_TYPE` は `nvenc` または `vaapi` を明示してください。`.env.example` の値は `none` のため、コピーした `.env` のままではソフトウェアエンコードになります。
+- VA-API に使う GPU が `/dev/dri/renderD128`（既定）でない場合は、`VAAPI_DEVICE` でノードを指定し、GID もそのノードで確認してください。
+
+エンコーダは用途ごとに独立して決まります。負荷に応じた自動振り分けや、障害時の自動切替は行いません。
+
+- **視聴（ライブ・録画・追っかけ再生）**: `HW_ACCEL_TYPE` の方式
+- **録画後エンコード**: 管理コンソールのエンコードプロファイルで選んだ方式
+
+#### GHCR 配布版の利用
+
+エンコーダに合ったイメージを選び、`HW_ACCEL_TYPE` も必ず同じ方式に揃えてください。Compose では `HW_ACCEL_TYPE` の既定が `none` のため、イメージを替えるだけでは有効になりません。
+
+| 用途 | タグの例 | `HW_ACCEL_TYPE` | デバイスアクセス |
+| :--- | :--- | :--- | :--- |
+| ソフトウェア | `latest` | `none` | 不要 |
+| NVIDIA NVENC | `latest-nvenc` | `nvenc` | `nvidia-container-toolkit` + [`compose.nvenc.yaml`](compose.nvenc.yaml) の GPU 設定 |
+| Intel QSV | `latest-qsv` | `qsv` | `/dev/dri` + レンダーノードの GID |
+| VA-API（AMD / Intel） | `latest-vaapi` | `vaapi` | `/dev/dri` + レンダーノードの GID |
+| NVENC + VA-API | `latest-nvenc-vaapi` | `nvenc` または `vaapi` | [`compose.nvenc-vaapi.yaml`](compose.nvenc-vaapi.yaml)（NVENC と VA-API の両方の条件が必要） |
+
+QSV の場合は、次の内容で `compose.override.yaml` を作成します。VA-API の場合は `image` を `latest-vaapi`、`HW_ACCEL_TYPE` を `vaapi` に変更してください。
+
+```yaml
+services:
+  app:
+    image: ghcr.io/tkgstrator/kototv:latest-qsv
+    build: !reset null # ローカルビルドを無効化
+    environment:
+      HW_ACCEL_TYPE: qsv
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${RENDER_GID:?RENDER_GID を .env に設定してください}"
+```
+
+```sh
+# レンダーノードの GID を確認し、.env に RENDER_GID=<表示された値> を追記
+stat -c '%g' /dev/dri/renderD128
+
+# イメージを取得して起動（更新時も同じ）
+docker compose pull app
+docker compose up -d
+```
+
+- **複数 GPU の場合**: 既定では `renderD128` を優先します。別のノードを使う場合は、`services.app.environment` に `QSV_DEVICE` または `VAAPI_DEVICE`（例: `/dev/dri/renderD129`）を追加し、GID もそのノードで確認してください。
+- **NVENC の場合**: `compose.override.yaml` には `image`（`latest-nvenc`）と `build: !reset null` だけを記述し、`docker compose -f compose.yaml -f compose.nvenc.yaml -f compose.override.yaml up -d` で起動します。
+- **NVENC + VA-API の場合**: 同様に `image`（`latest-nvenc-vaapi`）と `build: !reset null` だけを記述し、`docker compose -f compose.yaml -f compose.nvenc-vaapi.yaml -f compose.override.yaml up -d` で起動します。
+
+#### その他の設定
 
 - **メール OTP ログイン（任意・既定無効）**: メンバーがメールの 6 桁コードでログインできるようにする場合は、[メール OTP ログインの設定](docs/email-otp.md) を参照してください。
 - **Cloudflare Access ログイン（任意・既定無効）**: Cloudflare Access 経由でブラウザログインできるようにする場合は、[Cloudflare Access ログインの設定](docs/access-login.md) を参照してください。
@@ -256,7 +326,7 @@ bun run dev                                # Vite: http://localhost:5173 / Hono:
 ├── config/mirakc/config.yml        # Mirakc 設定テンプレート
 ├── tests/                          # Playwright E2E / UX / Visual テスト
 ├── compose.yaml                    # mirakc + postgres + app（本番ベース）
-├── compose.{nvenc,qsv,vaapi}.yaml  # HW エンコーダ別オーバーレイ
+├── compose.{nvenc,qsv,vaapi,nvenc-vaapi}.yaml  # HW エンコーダ別オーバーレイ
 ├── compose.example.yaml            # チューナーデバイスのオーバーレイ例
 ├── Dockerfile                      # multi-stage（bun + ffmpeg + HW_ACCEL 切替）
 ├── .env.example                    # 環境変数テンプレート

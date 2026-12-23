@@ -1,8 +1,9 @@
 # Publishes the KotoTV server image to GHCR. This workflow only publishes: it never deploys to a host.
 #
 # Image: ghcr.io/tkgstrator/kototv (linux/amd64)
-# Tags:  master -> latest, sha-<short>          (NVENC: latest-nvenc, sha-<short>-nvenc)
-#        vX.Y.Z -> X.Y.Z                        (NVENC: X.Y.Z-nvenc)
+# Tags:  master -> latest, sha-<short>
+#        vX.Y.Z -> X.Y.Z
+#        Hardware variants append -nvenc, -qsv, -vaapi or -nvenc-vaapi to every tag (e.g. latest-qsv).
 # Auth:  built-in GITHUB_TOKEN (packages: write on the image job only)
 name: Deployment
 
@@ -46,6 +47,12 @@ jobs:
             suffix: ""
           - hw_accel: nvenc
             suffix: "-nvenc"
+          - hw_accel: qsv
+            suffix: "-qsv"
+          - hw_accel: vaapi
+            suffix: "-vaapi"
+          - hw_accel: nvenc-vaapi
+            suffix: "-nvenc-vaapi"
     env:
       IMAGE: ghcr.io/tkgstrator/kototv
     steps:
