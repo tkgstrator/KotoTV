@@ -1,4 +1,4 @@
-// Audio track probing for recordings (completed `.ts`/`.mp4` and in-progress `.tmp.ts`).
+// Audio track probing for recordings (completed `.ts`/`.mp4`/`.mkv` and in-progress `.tmp.ts`).
 // - ffprobe runs through the shared timeout-safe runner, bounded by a semaphore (4) with
 //   single-flight dedupe and a bounded LRU cache (stat key for completed files, 15s TTL in-progress).
 // - ISDB-T dual-mono detection never assumes ordinary stereo / 5.1 is dual-mono.

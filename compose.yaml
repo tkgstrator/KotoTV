@@ -48,6 +48,8 @@ services:
       HLS_DIR: ${HLS_DIR:-/app/data/hls}
       HLS_IDLE_KILL_MS: ${HLS_IDLE_KILL_MS:-15000}
       RECORDINGS_DIR: ${RECORDINGS_DIR:-/app/data/recordings}
+      # Post-recording encode container: mp4 (default) or mkv (opt-in, see README).
+      ENCODE_CONTAINER: ${ENCODE_CONTAINER:-mp4}
       # Email OTP sign-in (docs/email-otp.md). Leave all unset to disable.
       EMAIL_OTP_CF_ACCOUNT_ID: ${EMAIL_OTP_CF_ACCOUNT_ID:-}
       EMAIL_OTP_CF_API_TOKEN: ${EMAIL_OTP_CF_API_TOKEN:-}

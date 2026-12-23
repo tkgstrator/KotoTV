@@ -246,7 +246,7 @@ export function buildMpegtsArgs(opts: DirectStreamArgsOptions): string[] {
 }
 
 export type RecordingHlsArgsOptions = AudioArgsOptions & {
-  /** Absolute path to the recorded TS/MP4 file used as input (ignored when `chase`). */
+  /** Absolute path to the recorded TS/MP4/MKV file used as input (ignored when `chase`). */
   inputPath: string
   /** Chase playback: read the growing `.tmp.ts` from stdin (`pipe:0`) and resample audio. */
   chase?: boolean

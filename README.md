@@ -125,7 +125,7 @@ Web UI は**サーバー管理コンソール**として提供しています（
 - [x] 自動録画ルール（キーワード / 正規表現、除外ワード、チャンネル・ジャンル・曜日・時間帯、優先度、重複回避、再放送除外、新番組のみ、前後マージン、最新 N 件保持）
 - [x] チューナー競合の自動調停・再起動時のクラッシュ復旧・録画保護フラグ
 - [x] 録画中の MPEG-TS パケット診断（ドロップ / エラー / スクランブル集計・警告）
-- [x] サムネイル自動生成・認証付き Range ダウンロード（`.ts` / `.mp4`）
+- [x] サムネイル自動生成・認証付き Range ダウンロード（`.ts` / `.mp4` / `.mkv`）
 - [x] 録画後自動エンコードキュー（`avc` / `hevc` / `vp9`、即時 / アイドル実行、並列数制御、元ファイル削除オプション、ベンチマーク計測）
 - [x] 録画視聴 API（VOD HLS キャッシュ・追っかけ再生・マルチ音声 / デュアルモノ・レジューム位置同期）
 - [x] Webhook 通知（Discord / Slack / 汎用 JSON）
@@ -256,6 +256,15 @@ docker compose up -d
 - **複数 GPU の場合**: 既定では `renderD128` を優先します。別のノードを使う場合は、`services.app.environment` に `QSV_DEVICE` または `VAAPI_DEVICE`（例: `/dev/dri/renderD129`）を追加し、GID もそのノードで確認してください。
 - **NVENC の場合**: `compose.override.yaml` には `image`（`latest-nvenc`）と `build: !reset null` だけを記述し、`docker compose -f compose.yaml -f compose.nvenc.yaml -f compose.override.yaml up -d` で起動します。
 - **NVENC + VA-API の場合**: 同様に `image`（`latest-nvenc-vaapi`）と `build: !reset null` だけを記述し、`docker compose -f compose.yaml -f compose.nvenc-vaapi.yaml -f compose.override.yaml up -d` で起動します。
+
+#### MKV での録画後エンコード（任意）
+
+録画後エンコードの出力形式は既定で MP4 です。`.env` に `ENCODE_CONTAINER=mkv` を指定してサーバーを再起動すると MKV になります。
+
+- **字幕**: 放送 TS の ARIB 字幕を ASS 形式に変換して保存します。
+- **音声**: すべての音声トラックを残します。
+- **Apple アプリでの字幕**: 録画の再生画面で字幕トラックを選択します。表示はテキストのみで、ASS の装飾や位置は反映されません。字幕を選べるのは MKV の録画だけです。
+- **注意**: 切り替え前にエンコードした MP4 は変換されません。元の TS を削除した録画の字幕は復元できません。
 
 #### その他の設定
 

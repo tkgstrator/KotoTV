@@ -3,7 +3,12 @@ import { zValidator } from '@hono/zod-validator'
 import type { AuthVariables } from '@server/lib/auth-middleware'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
-import { buildContentDisposition, buildFileResponse, resolveSafeRecordingPath } from '@server/lib/recording-files'
+import {
+  buildContentDisposition,
+  buildFileResponse,
+  RECORDING_MEDIA_EXT_RE,
+  resolveSafeRecordingPath
+} from '@server/lib/recording-files'
 import { recordingEncodeRoute } from '@server/routes/encode-jobs'
 import { PRIVATE_NO_STORE, recordingPlaybackRoute } from '@server/routes/recording-playback'
 import { recordingTracksRoute } from '@server/routes/recording-tracks'
@@ -187,7 +192,7 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
     if (row.status !== 'completed' || !row.filePath)
       throw new HTTPException(404, { message: 'recording file not found' })
     const safePath = await resolveSafeRecordingPath(row.filePath, {
-      allowedExts: /\.(ts|mp4)$/i,
+      allowedExts: RECORDING_MEDIA_EXT_RE,
       requireNonEmpty: true
     })
     if (!safePath) throw new HTTPException(404, { message: 'recording file not found' })

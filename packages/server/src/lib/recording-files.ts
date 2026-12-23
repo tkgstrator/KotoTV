@@ -3,7 +3,7 @@ import path from 'node:path'
 import { env } from '@server/lib/config'
 
 /** Matches the media extensions a recording file may have on disk. */
-export const RECORDING_MEDIA_EXT_RE = /\.(ts|mp4)$/i
+export const RECORDING_MEDIA_EXT_RE = /\.(ts|mp4|mkv)$/i
 
 type ResolveSafeOptions = {
   /** Reject paths whose name does not match this pattern. */
@@ -119,7 +119,7 @@ export async function resolveSafeThumbnailPath(sourceFilePath: string): Promise<
 
 /** Deterministically map an in-progress path to its final path (`foo.tmp.ts` -> `foo.ts`). */
 export function deriveFinalRecordingPath(tmpPath: string): string {
-  return tmpPath.replace(/\.tmp\.(ts|mp4)$/i, '.$1')
+  return tmpPath.replace(/\.tmp\.(ts|mp4|mkv)$/i, '.$1')
 }
 
 function encodeRfc5987(value: string): string {

@@ -287,14 +287,32 @@ describe('dual-probe validation', () => {
   test('summarizeProbe counts streams and parses duration', () => {
     expect(
       summarizeProbe({
-        format: { duration: '12.5' },
-        streams: [{ codec_type: 'video' }, { codec_type: 'audio' }, { codec_type: 'audio' }, { codec_type: 'data' }]
+        format: { duration: '12.5', start_time: '0.500000' },
+        streams: [
+          { codec_type: 'video', start_time: '1.600000' },
+          { codec_type: 'audio', channels: 6, start_time: '1.500000' },
+          { codec_type: 'audio' },
+          { codec_type: 'data' },
+          { codec_type: 'subtitle', codec_name: 'arib_caption', start_time: '0.500000' }
+        ]
       })
-    ).toEqual({ durationSec: 12.5, videoStreams: 1, audioStreams: 2 })
+    ).toEqual({
+      durationSec: 12.5,
+      videoStreams: 1,
+      audioStreams: 2,
+      startTimeSec: 1.5,
+      mappedDurationSec: 11.5,
+      audioChannels: [6, 0],
+      subtitleCodecs: ['arib_caption']
+    })
     expect(summarizeProbe({ format: { duration: 'N/A' } })).toEqual({
       durationSec: null,
       videoStreams: 0,
-      audioStreams: 0
+      audioStreams: 0,
+      startTimeSec: null,
+      mappedDurationSec: null,
+      audioChannels: [],
+      subtitleCodecs: []
     })
   })
 })

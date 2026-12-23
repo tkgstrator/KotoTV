@@ -11,7 +11,7 @@
 import type { AuthVariables } from '@server/lib/auth-middleware'
 import { logger } from '@server/lib/logger'
 import { prisma } from '@server/lib/prisma'
-import { resolveSafeRecordingPath } from '@server/lib/recording-files'
+import { RECORDING_MEDIA_EXT_RE, resolveSafeRecordingPath } from '@server/lib/recording-files'
 import { IN_PROGRESS_TMP_RE } from '@server/routes/recording-tracks'
 import {
   type StartRecordingStreamRequest,
@@ -124,7 +124,7 @@ export async function handleStartRecordingStream(c: Ctx, recordingId: string) {
       if (!row.filePath) {
         return c.json(errorBody('RECORDING_FILE_MISSING', 'recording file is not available'), 422)
       }
-      const safePath = await resolveSafeRecordingPath(row.filePath)
+      const safePath = await resolveSafeRecordingPath(row.filePath, { allowedExts: RECORDING_MEDIA_EXT_RE })
       if (!safePath) {
         routeLogger.warn({ recordingId }, 'recording file missing or outside RECORDINGS_DIR')
         return c.json(errorBody('RECORDING_FILE_NOT_FOUND', 'recording file not found on disk'), 404)

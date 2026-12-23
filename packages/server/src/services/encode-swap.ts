@@ -1,4 +1,4 @@
-// Encode swap commit (split from encode-runner.ts): rename the validated temp output into place,
+// Encode swap commit (split from encode-runner.ts): publish the validated temp output without clobbering,
 // preserve the thumbnail and CAS the Recording + EncodeJob rows in ONE transaction, all under the
 // per-recording media lock. Failure handling distinguishes deliberate rollbacks (sentinels) from
 // unexpected transaction errors: the latter are reconciled against the authoritative rows BEFORE
@@ -6,7 +6,8 @@
 // rollback never strands the job as `running`.
 
 import { constants } from 'node:fs'
-import { copyFile, rename, rm, stat } from 'node:fs/promises'
+import { copyFile, link, rm } from 'node:fs/promises'
+import path from 'node:path'
 import type { Prisma } from '@server/generated/prisma/client'
 import { fallbackFinalOutputPath, planOriginalRetention, thumbnailPathFor } from '@server/lib/ffmpeg-encode'
 import { logger } from '@server/lib/logger'
@@ -50,11 +51,39 @@ class SwapSentinel extends Error {
   }
 }
 
-async function exists(p: string): Promise<boolean> {
-  return stat(p).then(
-    () => true,
-    () => false
-  )
+/** Collision name in the same container as the preferred output, so the extension never lies. */
+function collisionFinalPath(s: SwapInput): string {
+  const fallback = path.parse(fallbackFinalOutputPath(s.safeInputPath, s.entry.jobId))
+  return path.join(fallback.dir, `${fallback.name}${path.extname(s.preferredFinal)}`)
+}
+
+/**
+ * Hard-link the temp output to its final name: unlike `rename`, `link` never replaces an existing
+ * file. The collision name is tried once; every other error (e.g. no hard-link support) fails closed.
+ */
+async function publishOutput(s: SwapInput): Promise<{ finalPath: string } | { reason: string }> {
+  for (const finalPath of [s.preferredFinal, collisionFinalPath(s)]) {
+    try {
+      await link(s.tempPath, finalPath)
+      return { finalPath }
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code
+      if (code === 'EEXIST') continue
+      swapLogger.error({ err, jobId: s.entry.jobId }, 'encode output publish failed')
+      return { reason: `publish_${typeof code === 'string' ? code : 'error'}` }
+    }
+  }
+  return { reason: 'output_exists' }
+}
+
+/** Drop the temp name of a published output. On failure the runner still owns it and retries. */
+async function releaseTemp(s: SwapInput): Promise<void> {
+  try {
+    await rm(s.tempPath, { force: true })
+    s.onRenamed()
+  } catch (err) {
+    swapLogger.warn({ err, jobId: s.entry.jobId }, 'encode temp unlink failed')
+  }
 }
 
 /** Machine-readable, path-free error tag for `errorReason` (e.g. Prisma `P2003`). */
@@ -152,11 +181,10 @@ export async function commitSwap(s: SwapInput): Promise<Outcome> {
   return withRecordingMediaLock(entry.recordingId, async () => {
     if (!fenced()) return NOOP
     if (entry.controller.signal.aborted || s.deps.isTombstoned(entry.recordingId)) return ABORTED
-    const finalPath = (await exists(s.preferredFinal))
-      ? fallbackFinalOutputPath(s.safeInputPath, entry.jobId)
-      : s.preferredFinal
-    await rename(s.tempPath, finalPath)
-    s.onRenamed()
+    const published = await publishOutput(s)
+    if ('reason' in published) return fail(published.reason)
+    const { finalPath } = published
+    await releaseTemp(s)
     const createdThumb = await preserveThumbnail(s.safeInputPath, finalPath)
     const owned = [finalPath, createdThumb]
     const completed: Outcome = {

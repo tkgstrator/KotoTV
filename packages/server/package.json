@@ -13,6 +13,7 @@
     "@hono/zod-validator": "^0.7.0",
     "@prisma/adapter-pg": "^7.7.0",
     "@prisma/client": "^7.7.0",
+    "aribb24.js": "2.0.37",
     "dotenv": "^17.4.2",
     "hono": "^4.7.10",
     "jose": "6.3.1",

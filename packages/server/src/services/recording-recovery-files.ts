@@ -11,7 +11,7 @@ import { isActiveTempFile } from '@server/services/recording-thumbnail'
 import { alignTsFileToPacketBoundary } from '@server/services/recording-writer'
 
 export const TMP_TS_RE = /\.tmp\.ts$/i
-export const ANY_TMP_MEDIA_RE = /\.tmp\.(ts|mp4)$/i
+export const ANY_TMP_MEDIA_RE = /\.tmp\.(ts|mp4|mkv)$/i
 
 const recLogger = logger.child({ module: 'recording-recovery' })
 
