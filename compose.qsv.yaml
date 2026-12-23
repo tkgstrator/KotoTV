@@ -1,14 +1,16 @@
 # ─── Intel QSV overlay ────────────────────────────────────────────────────────
 # Usage:
-#   docker compose -f docker-compose.yml -f compose.qsv.yaml up
+#   docker compose -f compose.yaml -f compose.qsv.yaml up -d --build
 #
 # Host requirements:
-#   - /dev/dri present (renderD128 etc.)
-#   - intel-media-va-driver or intel-media-va-driver-non-free on the host
-#   - Kernel i915 module loaded
+#   - /dev/dri present with a render node of an Intel GPU
+#     (the user-space driver is included in the image)
 #
-# Build the QSV image variant before composing:
-#   docker buildx build --build-arg HW_ACCEL=qsv -t app:qsv .
+# Settings (.env or shell):
+#   RENDER_GID   Numeric group ID owning the render node:
+#                  stat -c '%g' /dev/dri/renderD128
+#                Default: 10001, the app's own group (no extra access).
+#   QSV_DEVICE   QSV render node. Auto-detected when unset; do not set it empty.
 services:
   app:
     build:
@@ -17,5 +19,10 @@ services:
         HW_ACCEL: qsv
     environment:
       HW_ACCEL_TYPE: qsv
+      # No value: passed through only when set, because the app rejects an empty path.
+      QSV_DEVICE:
     devices:
       - /dev/dri:/dev/dri
+    # The app runs as a non-root user, so it needs the render node's group.
+    group_add:
+      - "${RENDER_GID:-10001}"

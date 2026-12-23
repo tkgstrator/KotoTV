@@ -1,0 +1,45 @@
+# ─── NVIDIA NVENC + VA-API (Intel / AMD) overlay ─────────────────────────────
+# Gives the app both an NVIDIA GPU and a VA-API render node in one image.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.nvenc-vaapi.yaml up -d --build
+#
+# Host requirements:
+#   - NVIDIA driver and nvidia-container-toolkit, with the `nvidia` runtime
+#     registered in Docker (nvidia-ctk runtime configure --runtime=docker)
+#   - /dev/dri present with a render node of a VA-API capable GPU
+#
+# Settings (.env or shell):
+#   RENDER_GID            Required. Numeric group ID owning the render node:
+#                           stat -c '%g' /dev/dri/renderD128
+#   VAAPI_DEVICE          VA-API render node. Default: /dev/dri/renderD128.
+#                         The NVIDIA GPU can own a render node too, so check
+#                         /dev/dri/by-path and pick the Intel / AMD one. Take
+#                         RENDER_GID from that same node.
+#   HW_ACCEL_TYPE         Default encoder: nvenc or vaapi. Default: nvenc.
+#
+# If using .env.example, change HW_ACCEL_TYPE=none to nvenc or vaapi.
+services:
+  app:
+    build:
+      context: .
+      args:
+        HW_ACCEL: nvenc-vaapi
+    runtime: nvidia
+    environment:
+      HW_ACCEL_TYPE: ${HW_ACCEL_TYPE:-nvenc}
+      VAAPI_DEVICE: ${VAAPI_DEVICE:-/dev/dri/renderD128}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: video,compute,utility
+    devices:
+      - /dev/dri:/dev/dri
+    # The app runs as a non-root user, so it needs the render node's group.
+    group_add:
+      - "${RENDER_GID:?Set RENDER_GID to the group ID of the VA-API render node}"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu, video, compute, utility]

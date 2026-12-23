@@ -1,5 +1,5 @@
 # ─── Build argument: hardware acceleration backend ────────────────────────────
-# Values: none | nvenc | qsv | vaapi
+# Values: none | nvenc | qsv | vaapi | nvenc-vaapi
 ARG HW_ACCEL=none
 
 # ─── Bun binary source (glibc, matches all Debian/Ubuntu runtime stages) ──────
@@ -66,29 +66,55 @@ RUN --mount=type=cache,id=apt-cache-nvenc,target=/var/cache/apt,sharing=locked \
 COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=bun-bin /usr/local/bin/bunx /usr/local/bin/bunx
 
+ENV HW_ACCEL_TYPE=nvenc
+
 # ─── Runtime base: qsv — Intel QSV / VA-API ─────────────────────────────────
 FROM debian:bookworm-slim AS runtime-qsv
 
+# intel-media-va-driver-non-free (full encoders) lives in Debian's non-free.
 RUN --mount=type=cache,id=apt-cache-qsv,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-qsv,target=/var/lib/apt/lists,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
+    sed -i 's/^Components: main$/& non-free/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg \
         intel-media-va-driver-non-free libva-drm2 libva2
 
 COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=bun-bin /usr/local/bin/bunx /usr/local/bin/bunx
 
-# ─── Runtime base: vaapi — Mesa VA-API (AMD / generic) ───────────────────────
+ENV HW_ACCEL_TYPE=qsv
+
+# ─── Runtime base: vaapi — VA-API (Mesa for AMD / generic, iHD for Intel) ────
 FROM debian:bookworm-slim AS runtime-vaapi
 
+# The Intel driver is amd64-only, so other architectures get Mesa alone.
 RUN --mount=type=cache,id=apt-cache-vaapi,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-vaapi,target=/var/lib/apt/lists,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
+    sed -i 's/^Components: main$/& non-free/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg \
-        libva-drm2 libva2 mesa-va-drivers
+        libva-drm2 libva2 mesa-va-drivers \
+        $([ "$(dpkg --print-architecture)" = amd64 ] && echo intel-media-va-driver-non-free)
 
 COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=bun-bin /usr/local/bin/bunx /usr/local/bin/bunx
+
+ENV HW_ACCEL_TYPE=vaapi
+
+# ─── Runtime base: nvenc-vaapi — NVENC + VA-API (Intel iGPU / Mesa) ──────────
+# NVIDIA libraries are injected at run time by the NVIDIA Container Toolkit.
+FROM runtime-none AS runtime-nvenc-vaapi
+
+RUN --mount=type=cache,id=apt-cache-nvenc-vaapi,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-nvenc-vaapi,target=/var/lib/apt/lists,sharing=locked \
+    sed -i 's/^Components: main$/& non-free/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        libva-drm2 libva2 mesa-va-drivers \
+        $([ "$(dpkg --print-architecture)" = amd64 ] && echo intel-media-va-driver-non-free)
+
+ENV NVIDIA_DRIVER_CAPABILITIES=video,compute,utility
+# The server takes one backend, so the combined image defaults to NVENC.
+ENV HW_ACCEL_TYPE=nvenc
 
 # ─── Final runtime ───────────────────────────────────────────────────────────
 FROM runtime-${HW_ACCEL} AS runtime
