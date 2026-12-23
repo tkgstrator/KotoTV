@@ -161,6 +161,9 @@ Web UI は**サーバー管理コンソール**として提供しています（
 
 ### セットアップ
 
+- **GHCR 配布版（Linux amd64）** — CI 通過後に `ghcr.io/tkgstrator/kototv` へ公開します。`master` は `latest` と `sha-<短縮SHA>`、`vX.Y.Z` タグは `X.Y.Z` です。NVENC 版は各タグの末尾に `-nvenc` が付きます。
+- **サーバーの更新** — イメージの公開だけでは稼働中のコンテナは更新されません。以下の Compose 構成はローカルビルドを使用します。
+
 - 起動前に [mirakc の設定](config/mirakc/config.yml) の `tuners` を機器に、`channels` を受信地域に合わせてください。
 - 既定では `/dev/dvb` を使います。別のデバイスを使う場合は [Compose の設定例](compose.example.yaml) を参考に、起動前に `services.mirakc.devices` を変更してください。
 

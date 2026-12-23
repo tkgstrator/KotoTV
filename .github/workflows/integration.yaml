@@ -1,50 +1,150 @@
-name: Continuous Integration
+name: Integration
+
+# master pushes and v* tags run this through deployment.yaml (`workflow_call`), never standalone.
+# A branch filter on `push` also excludes all tag pushes.
 on:
   push:
+    branches-ignore:
+      - master
+  pull_request:
+  workflow_call:
+
+# In a called workflow `github.workflow` / `github.event_name` are the caller's, so the literal prefix
+# keeps this group distinct from the caller's own, and release refs are never cancelled.
+concurrency:
+  group: integration-${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  NODE_OPTIONS: --max-old-space-size=3072
+
 jobs:
   commitlint:
-    name: CommitLint
-    if: github.event.action != 'closed' || github.event.pull_request.merged != true
+    name: Commit Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
-      - name: Bun
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - name: Install dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
-      - name: Validate current commit (last commit) with commitlint
-        if: github.event_name == 'push'
-        run: bunx commitlint --last --verbose
-      - name: Validate PR commits with commitlint
+
+      # Installed outside the repo; the repository's own rules are copied next to the isolated install.
+      - name: Install commitlint (isolated)
+        run: |
+          CL_DIR="$RUNNER_TEMP/commitlint"
+          mkdir -p "$CL_DIR"
+          bun add --cwd "$CL_DIR" @commitlint/cli @commitlint/config-conventional conventional-changelog-conventionalcommits
+          cp .commitlintrc.yaml "$CL_DIR/.commitlintrc.yaml"
+          echo "NODE_PATH=$CL_DIR/node_modules" >> "$GITHUB_ENV"
+
+      - name: Validate PR commits
         if: github.event_name == 'pull_request'
-        run: bunx commitlint --from ${{ github.event.pull_request.head.sha }}~${{
-          github.event.pull_request.commits }} --to ${{
-          github.event.pull_request.head.sha }} --verbose
+        run: |
+          bun "$RUNNER_TEMP/commitlint/node_modules/.bin/commitlint" \
+            --config "$RUNNER_TEMP/commitlint/.commitlintrc.yaml" \
+            --from "${{ github.event.pull_request.base.sha }}" \
+            --to "${{ github.event.pull_request.head.sha }}" \
+            --verbose
+
+      - name: Validate last commit
+        if: github.event_name != 'pull_request'
+        run: |
+          bun "$RUNNER_TEMP/commitlint/node_modules/.bin/commitlint" \
+            --config "$RUNNER_TEMP/commitlint/.commitlintrc.yaml" \
+            --last \
+            --verbose
+
   check:
     name: Code Check
     runs-on: ubuntu-latest
-    if: github.event.action != 'closed' || github.event.pull_request.merged != true
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
-      - name: Bun
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
-      - name: Check
+
+      - name: Biome lint and format
+        run: bunx --no-install biome check --reporter=github .
+
+      # Files already over the limit are exempt by path; do not add new entries.
+      - name: Check max file length (400 lines)
+        env:
+          LEGACY_FILES: |
+            packages/client/src/components/recording/rule-form.tsx
+            packages/client/src/components/ui/sidebar.tsx
+            packages/server/src/lib/ffmpeg.test.ts
+            packages/server/src/routes/auth.test.ts
+            packages/server/src/routes/encode-profiles.benchmark.test.ts
+            packages/server/src/services/encode-benchmark.test.ts
+            packages/server/src/services/ll-hls-muxer.ts
+            packages/server/src/services/recording-thumbnail.test.ts
+            packages/server/src/services/rule-matcher.test.ts
+            tests/e2e/live-streaming.spec.ts
         run: |
-          bunx --no-install biome check
+          set -euo pipefail
+          FAILED=0
+          while IFS= read -r -d '' file; do
+            if [[ "$file" == *.gen.ts || "$file" == *.d.ts ]]; then continue; fi
+            if grep -Fxq -- "$file" <<< "$LEGACY_FILES"; then continue; fi
+            lines=$(wc -l < "$file" | tr -d '[:space:]')
+            if [ "$lines" -gt 400 ]; then
+              echo "::error file=${file}::File has ${lines} lines (limit: 400); split into smaller modules."
+              FAILED=1
+            fi
+          done < <(git ls-files -z -- '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs' '*.cjs')
+          exit "$FAILED"
+
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Prisma client generation reads this but never connects.
+      DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/koto
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Generate Prisma client
+        run: bun run --cwd packages/server db:generate
+
+      - name: Typecheck
+        run: bun run typecheck
+
   test:
     name: Run Tests
     runs-on: ubuntu-latest
-    if: github.event.action != 'closed' || github.event.pull_request.merged != true
+    timeout-minutes: 20
     env:
-      DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/koto
       NODE_ENV: test
     services:
       postgres:
@@ -54,33 +154,65 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: password
         ports:
-          - 5432:5432
+          - 5432
         options: >-
           --health-cmd "pg_isready -U postgres -d koto" --health-interval 5s
           --health-timeout 5s --health-retries 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
+
+      # With Docker-in-Docker the published port lives on the DOCKER_HOST machine, not on localhost.
+      - name: Resolve database URL
+        run: |
+          DB_HOST=127.0.0.1
+          case "${DOCKER_HOST:-}" in
+            tcp://*) DB_HOST=$(printf '%s' "$DOCKER_HOST" | sed -E 's#^tcp://([^:/]+).*#\1#') ;;
+          esac
+          echo "DATABASE_URL=postgresql://postgres:password@${DB_HOST}:${{ job.services.postgres.ports['5432'] }}/koto" >> "$GITHUB_ENV"
+
       - name: Generate Prisma client
         run: bun run --cwd packages/server db:generate
+
       - name: Apply Prisma migrations
         run: cd packages/server && bunx --no-install prisma migrate deploy
+
       - name: Run tests
-        run: bun test packages/
+        run: bun run test
+
   docker-build:
     name: Docker Build
     runs-on: ubuntu-latest
-    if: github.event.action != 'closed' || github.event.pull_request.merged != true
+    timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      - name: Build Docker image (none)
-        run: docker buildx build --target runtime --build-arg HW_ACCEL=none --load -t kototv:ci .
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Docker image (no push)
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          target: runtime
+          build-args: HW_ACCEL=none
+          push: false
+          load: true
+          tags: kototv:ci
+          cache-from: type=gha,scope=none
+          cache-to: type=gha,mode=max,scope=none

@@ -50,16 +50,16 @@ RUN bun run --cwd packages/client build
 # ─── Runtime base: none — Debian slim + software FFmpeg ──────────────────────
 FROM oven/bun:1-slim AS runtime-none
 
-RUN --mount=type=cache,target=/var/cache/apt \
-    --mount=type=cache,target=/var/lib/apt/lists \
+RUN --mount=type=cache,id=apt-cache-none,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-none,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg
 
 # ─── Runtime base: nvenc — NVIDIA CUDA + FFmpeg ──────────────────────────────
 FROM nvidia/cuda:12.4.1-base-ubuntu22.04 AS runtime-nvenc
 
-RUN --mount=type=cache,target=/var/cache/apt \
-    --mount=type=cache,target=/var/lib/apt/lists \
+RUN --mount=type=cache,id=apt-cache-nvenc,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-nvenc,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg
 
@@ -69,8 +69,8 @@ COPY --from=bun-bin /usr/local/bin/bunx /usr/local/bin/bunx
 # ─── Runtime base: qsv — Intel QSV / VA-API ─────────────────────────────────
 FROM debian:bookworm-slim AS runtime-qsv
 
-RUN --mount=type=cache,target=/var/cache/apt \
-    --mount=type=cache,target=/var/lib/apt/lists \
+RUN --mount=type=cache,id=apt-cache-qsv,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-qsv,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg \
         intel-media-va-driver-non-free libva-drm2 libva2
@@ -81,8 +81,8 @@ COPY --from=bun-bin /usr/local/bin/bunx /usr/local/bin/bunx
 # ─── Runtime base: vaapi — Mesa VA-API (AMD / generic) ───────────────────────
 FROM debian:bookworm-slim AS runtime-vaapi
 
-RUN --mount=type=cache,target=/var/cache/apt \
-    --mount=type=cache,target=/var/lib/apt/lists \
+RUN --mount=type=cache,id=apt-cache-vaapi,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-vaapi,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg \
         libva-drm2 libva2 mesa-va-drivers

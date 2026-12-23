@@ -1,31 +1,134 @@
-name: Deploy to Cloudflare Workers
+# Publishes the KotoTV server image to GHCR. This workflow only publishes: it never deploys to a host.
+#
+# Image: ghcr.io/tkgstrator/kototv (linux/amd64)
+# Tags:  master -> latest, sha-<short>          (NVENC: latest-nvenc, sha-<short>-nvenc)
+#        vX.Y.Z -> X.Y.Z                        (NVENC: X.Y.Z-nvenc)
+# Auth:  built-in GITHUB_TOKEN (packages: write on the image job only)
+name: Deployment
+
+# No paths-ignore: integration.yaml skips master pushes, so this is the only CI run for them.
 on:
-  pull_request:
+  push:
     branches:
-      - develop
       - master
-    types: [closed]
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
-  deploy:
-    name: Deploy workers
-    if: github.event.pull_request.merged == true
+  # A local reusable workflow is always loaded from, and checks out, the commit being published.
+  ci:
+    if: github.event.deleted == false
+    name: Integration
+    uses: ./.github/workflows/integration.yaml
+    permissions:
+      contents: read
+
+  image:
+    name: Build & push image (${{ matrix.hw_accel }})
+    needs: ci
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - hw_accel: none
+            suffix: ""
+          - hw_accel: nvenc
+            suffix: "-nvenc"
+    env:
+      IMAGE: ghcr.io/tkgstrator/kototv
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
-      - name: Bun
-        uses: oven-sh/setup-bun@v2
+        uses: actions/checkout@v7
         with:
-          bun-version: latest
-      - name: Set environment
+          persist-credentials: false
+
+      # package.json carries a 0.0.0 placeholder, so the Git ref is the only version source.
+      - name: Resolve build version
+        id: version
         run: |
-          echo "ENVIRONMENT=$(if [[ '${{ github.event.pull_request.base.ref }}' == '${{ github.event.repository.default_branch }}' ]]; then echo 'production'; else echo 'development'; fi)" >> $GITHUB_ENV
-      - name: Wrangler deploy
-        uses: cloudflare/wrangler-action@v3
-        env:
-          ENVIRONMENT: ${{ github.event.pull_request.base.ref == 'master' && 'production' || 'development' }}
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME is not a strict vX.Y.Z version"
+              exit 1
+            fi
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="sha-${GITHUB_SHA::7}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
         with:
-          wranglerVersion: latest
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy --env ${{ env.ENVIRONMENT }} --minify src/index.ts
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # latest=false: otherwise the semver rule would also move `latest` on version tags.
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+            suffix=${{ matrix.suffix }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
+            type=sha,format=short,enable=${{ github.ref == 'refs/heads/master' }}
+            type=semver,pattern={{version}}
+          labels: |
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+
+      - name: Build & push (linux/amd64)
+        id: build
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            HW_ACCEL=${{ matrix.hw_accel }}
+            BUILD_VERSION=${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=${{ matrix.hw_accel }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.hw_accel }}
+
+      - name: Inspect manifest & summary
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VERSION: ${{ steps.version.outputs.version }}
+          HW_ACCEL: ${{ matrix.hw_accel }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}"
+          {
+            echo "### Published ${IMAGE} (${HW_ACCEL})"
+            echo ""
+            echo "- Digest: \`${DIGEST}\`"
+            echo "- Version: \`${VERSION}\`"
+            echo "- Tags:"
+            # shellcheck disable=SC2016 # literal Markdown backticks
+            printf '%s\n' "$TAGS" | sed 's/^/  - `/; s/$/`/'
+          } >> "$GITHUB_STEP_SUMMARY"
