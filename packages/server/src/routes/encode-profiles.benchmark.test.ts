@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { app } from '../app'
-import { prisma } from '../lib/prisma'
-import { BenchmarkResponseSchema } from '../schemas/EncodeProfile.dto'
+import { prisma } from '@server/lib/prisma'
+import { setupAdminSession } from '@server/routes/admin-session.fixture'
+import { BenchmarkResponseSchema } from '@server/schemas/encode-profile.dto'
+
+const request = setupAdminSession()
 
 // ---------------------------------------------------------------------------
 // Spawn stubbing — same pattern as encode-benchmark.test.ts.
@@ -123,7 +125,7 @@ describe('POST /api/encode-profiles/benchmark', () => {
     const profile = await seedProfile()
     const restore = withSpawnStub(() => fakeProc([progressLine(45.3)], 0))
     try {
-      const res = await app.request('/api/encode-profiles/benchmark', {
+      const res = await request('/api/encode-profiles/benchmark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -155,7 +157,7 @@ describe('POST /api/encode-profiles/benchmark', () => {
   test('returns 200 with BenchmarkResponse shape when no profileId supplied', async () => {
     const restore = withSpawnStub(() => fakeProc([progressLine(45.3)], 0))
     try {
-      const res = await app.request('/api/encode-profiles/benchmark', {
+      const res = await request('/api/encode-profiles/benchmark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -198,7 +200,7 @@ describe('POST /api/encode-profiles/benchmark', () => {
       }
     }))
 
-    const { benchmarkProfile } = await import('../services/encode-benchmark')
+    const { benchmarkProfile } = await import('@server/services/encode-benchmark')
     let firstRun: Promise<unknown> | null = null
     try {
       firstRun = benchmarkProfile({
@@ -212,7 +214,7 @@ describe('POST /api/encode-profiles/benchmark', () => {
       })
       await new Promise((r) => setTimeout(r, 0))
 
-      const res = await app.request('/api/encode-profiles/benchmark', {
+      const res = await request('/api/encode-profiles/benchmark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -240,7 +242,7 @@ describe('POST /api/encode-profiles/benchmark', () => {
   })
 
   test('returns 400 when hwAccel has an invalid enum value', async () => {
-    const res = await app.request('/api/encode-profiles/benchmark', {
+    const res = await request('/api/encode-profiles/benchmark', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -261,6 +263,115 @@ describe('POST /api/encode-profiles/benchmark', () => {
   })
 })
 
+describe('Intel QSV / AMD AMF encoder combinations', () => {
+  const created: string[] = []
+  afterEach(async () => {
+    await cleanup()
+    await cleanupProfiles(created.splice(0))
+  })
+
+  async function postProfile(hwAccel: string, codec: string) {
+    return request('/api/encode-profiles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: `hw-${hwAccel}-${codec}`, hwAccel, codec })
+    })
+  }
+
+  async function patchProfile(id: string, body: Record<string, string>) {
+    return request(`/api/encode-profiles/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+  }
+
+  const accepted = [
+    ['qsv', 'avc'],
+    ['qsv', 'hevc'],
+    ['qsv', 'vp9'],
+    ['amf', 'avc'],
+    ['amf', 'hevc']
+  ] as const
+  for (const [hwAccel, codec] of accepted) {
+    test(`POST accepts hwAccel=${hwAccel} codec=${codec}`, async () => {
+      const res = await postProfile(hwAccel, codec)
+      expect(res.status).toBe(201)
+      const body = await res.json()
+      created.push(body.id)
+      expect(body.hwAccel).toBe(hwAccel)
+      expect(body.codec).toBe(codec)
+    })
+  }
+
+  test('POST rejects amf + vp9 with 400', async () => {
+    const res = await postProfile('amf', 'vp9')
+    expect(res.status).toBe(400)
+  })
+
+  test('PATCH rejects amf + vp9 in the body with 400', async () => {
+    const profile = await seedProfile('hw-patch-body')
+    created.push(profile.id)
+    expect((await patchProfile(profile.id, { hwAccel: 'amf', codec: 'vp9' })).status).toBe(400)
+  })
+
+  test('PATCH rejects a partial update merging into amf + vp9 (both directions)', async () => {
+    const vp9 = await prisma.encodeProfile.create({ data: { name: 'hw-cpu-vp9', codec: 'vp9', hwAccel: 'cpu' } })
+    const amf = await prisma.encodeProfile.create({ data: { name: 'hw-amf-avc', codec: 'avc', hwAccel: 'amf' } })
+    created.push(vp9.id, amf.id)
+    expect((await patchProfile(vp9.id, { hwAccel: 'amf' })).status).toBe(400)
+    expect((await patchProfile(amf.id, { codec: 'vp9' })).status).toBe(400)
+    expect((await prisma.encodeProfile.findUniqueOrThrow({ where: { id: vp9.id } })).hwAccel).toBe('cpu')
+    expect((await prisma.encodeProfile.findUniqueOrThrow({ where: { id: amf.id } })).codec).toBe('avc')
+    // A compatible partial update still succeeds.
+    expect((await patchProfile(amf.id, { codec: 'hevc' })).status).toBe(200)
+  })
+
+  test('concurrent partial PATCHes (hwAccel=amf vs codec=vp9) never persist amf + vp9', async () => {
+    for (let i = 0; i < 10; i++) {
+      const profile = await prisma.encodeProfile.create({
+        data: { name: `hw-race-${i}`, codec: 'avc', hwAccel: 'cpu' }
+      })
+      created.push(profile.id)
+      const [hw, codec] = await Promise.all([
+        patchProfile(profile.id, { hwAccel: 'amf' }),
+        patchProfile(profile.id, { codec: 'vp9' })
+      ])
+      const statuses = [hw.status, codec.status]
+      expect(statuses).toContain(400)
+      expect(statuses.every((s) => s === 200 || s === 400)).toBe(true)
+      const stored = await prisma.encodeProfile.findUniqueOrThrow({ where: { id: profile.id } })
+      expect(stored.hwAccel === 'amf' && stored.codec === 'vp9').toBe(false)
+    }
+  })
+
+  test('DB CHECK constraint rejects amf + vp9 even when written directly', async () => {
+    const profile = await prisma.encodeProfile.create({ data: { name: 'hw-db-chk', codec: 'avc', hwAccel: 'amf' } })
+    created.push(profile.id)
+    await expect(prisma.encodeProfile.update({ where: { id: profile.id }, data: { codec: 'vp9' } })).rejects.toThrow(
+      /encode_profiles_hw_accel_codec_chk/
+    )
+  })
+
+  for (const hwAccel of ['qsv', 'amf'] as const) {
+    test(`POST /benchmark succeeds and persists hwAccel=${hwAccel}`, async () => {
+      const restore = withSpawnStub(() => fakeProc([progressLine(45.3)], 0))
+      try {
+        const res = await request('/api/encode-profiles/benchmark', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ codec: 'avc', hwAccel, mode: 'advanced', rateControl: 'vbr', bitrateKbps: 4000 })
+        })
+        expect(res.status).toBe(200)
+        expect((await res.json()).ok).toBe(true)
+        expect((await prisma.benchmarkLog.findFirstOrThrow()).hwAccel).toBe(hwAccel)
+      } finally {
+        restore()
+      }
+    })
+  }
+})
+
 // ---------------------------------------------------------------------------
 // GET /api/encode-profiles/benchmark/history
 // ---------------------------------------------------------------------------
@@ -275,7 +386,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
   })
 
   test('returns 200 with empty items array when table is empty', async () => {
-    const res = await app.request('/api/encode-profiles/benchmark/history')
+    const res = await request('/api/encode-profiles/benchmark/history')
 
     expect(res.status).toBe(200)
     const body = await res.json()
@@ -287,7 +398,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
     await seedBenchmarkLog({ profileId: profile.id })
 
     try {
-      const res = await app.request('/api/encode-profiles/benchmark/history')
+      const res = await request('/api/encode-profiles/benchmark/history')
 
       expect(res.status).toBe(200)
       const body = await res.json()
@@ -302,7 +413,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
   test('returns null profileId and profileName when no profile linked', async () => {
     await seedBenchmarkLog()
 
-    const res = await app.request('/api/encode-profiles/benchmark/history')
+    const res = await request('/api/encode-profiles/benchmark/history')
 
     expect(res.status).toBe(200)
     const body = await res.json()
@@ -318,7 +429,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
     // Delete the profile — FK onDelete: SetNull should null out profile_id in bench row.
     await prisma.encodeProfile.delete({ where: { id: profile.id } })
 
-    const res = await app.request('/api/encode-profiles/benchmark/history')
+    const res = await request('/api/encode-profiles/benchmark/history')
 
     expect(res.status).toBe(200)
     const body = await res.json()
@@ -334,7 +445,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
     await seedBenchmarkLog({ profileId: profile.id })
 
     try {
-      const res = await app.request('/api/encode-profiles/benchmark/history')
+      const res = await request('/api/encode-profiles/benchmark/history')
 
       expect(res.status).toBe(200)
       const body = await res.json()
@@ -354,7 +465,7 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
     await seedBenchmarkLog({ createdAt: new Date(now - 1000) })
     await seedBenchmarkLog({ createdAt: new Date(now) })
 
-    const res = await app.request('/api/encode-profiles/benchmark/history')
+    const res = await request('/api/encode-profiles/benchmark/history')
 
     expect(res.status).toBe(200)
     const body = await res.json()
@@ -367,11 +478,14 @@ describe('GET /api/encode-profiles/benchmark/history', () => {
 
   test('returns at most 100 items when 150 rows are seeded', async () => {
     const now = Date.now()
-    for (let i = 0; i < 150; i++) {
-      await seedBenchmarkLog({ createdAt: new Date(now - i * 1000) })
-    }
+    // Single round trip: 150 sequential inserts can exceed the 5s test timeout on slow DB hosts.
+    const template = await seedBenchmarkLog({ createdAt: new Date(now) })
+    const { id: _id, createdAt: _createdAt, ...base } = template
+    await prisma.benchmarkLog.createMany({
+      data: Array.from({ length: 149 }, (_, i) => ({ ...base, createdAt: new Date(now - (i + 1) * 1000) }))
+    })
 
-    const res = await app.request('/api/encode-profiles/benchmark/history')
+    const res = await request('/api/encode-profiles/benchmark/history')
 
     expect(res.status).toBe(200)
     const body = await res.json()

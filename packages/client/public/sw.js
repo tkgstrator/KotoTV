@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kototv-v1'
+const CACHE_NAME = 'kototv-v2'
 const CHANNEL_CACHE = 'kototv-channels-v1'
 const STATIC_EXTENSIONS = /\.(js|css|png|jpg|jpeg|svg|ico|woff2?)$/
 const CHANNEL_URL_RE = /^\/api\/channels(\?|$)/

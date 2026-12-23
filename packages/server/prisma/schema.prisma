@@ -60,7 +60,9 @@ enum RuleEncodeTiming {
 enum HwAccelType {
   cpu
   nvenc
+  qsv
   vaapi
+  amf
 }
 
 enum RateControl {
@@ -80,6 +82,14 @@ enum EncodeMode {
   advanced
 }
 
+enum EncodeJobStatus {
+  pending
+  running
+  completed
+  failed
+  cancelled
+}
+
 model EncodeProfile {
   id          String            @id @default(uuid())
   name        String            @unique
@@ -94,12 +104,16 @@ model EncodeProfile {
   isDefault              Boolean    @default(false) @map("is_default")
   keepOriginalResolution Boolean    @default(true)  @map("keep_original_resolution")
   resolution             Resolution @default(hd720)
+  /// Phase 2: delete the original media after a successful post-recording encode.
+  deleteOriginal         Boolean    @default(false) @map("delete_original")
   createdAt              DateTime   @default(now()) @map("created_at")
   updatedAt              DateTime   @updatedAt      @map("updated_at")
 
-  rules         RecordingRule[]
-  schedules     RecordingSchedule[]
-  benchmarkLogs BenchmarkLog[]
+  rules             RecordingRule[]
+  schedules         RecordingSchedule[]
+  benchmarkLogs     BenchmarkLog[]
+  encodedRecordings Recording[]
+  encodeJobs        EncodeJob[]
 
   @@index([isDefault])
   @@map("encode_profiles")
@@ -118,6 +132,8 @@ model Program {
 
   @@index([channelId, startAt])
   @@index([startAt, endAt])
+  @@index([endAt])
+  @@index([channelId, fetchedAt(sort: Desc)])
   @@index([title])
   @@map("programs")
 }
@@ -136,7 +152,7 @@ model RecordingRule {
   timeStartMinutes   Int?               @map("time_start_minutes")
   timeEndMinutes     Int?               @map("time_end_minutes")
   priority           Int                @default(0)
-  avoidDuplicates    Boolean            @default(true) @map("avoid_duplicates")
+  avoidDuplicates    Boolean            @default(false) @map("avoid_duplicates")
   excludeReruns      Boolean            @default(false) @map("exclude_reruns")
   newOnly            Boolean            @default(false) @map("new_only")
   marginStartMinutes Int                @default(0)     @map("margin_start_minutes")
@@ -144,14 +160,17 @@ model RecordingRule {
   minDurationMinutes Int                @default(0)     @map("min_duration_minutes")
   keepLatestN        Int                @default(0)     @map("keep_latest_n")
   encodeProfileId    String?            @map("encode_profile_id")
+  createdByUserId    String?            @map("created_by_user_id")
   createdAt          DateTime           @default(now()) @map("created_at")
   updatedAt          DateTime           @updatedAt      @map("updated_at")
 
   schedules     RecordingSchedule[]
   encodeProfile EncodeProfile? @relation(fields: [encodeProfileId], references: [id], onDelete: SetNull)
+  createdByUser User?          @relation(fields: [createdByUserId], references: [id], onDelete: SetNull)
 
   @@index([enabled])
   @@index([encodeProfileId])
+  @@index([createdByUserId])
   @@map("recording_rules")
 }
 
@@ -163,20 +182,30 @@ model RecordingSchedule {
   startAt         DateTime       @map("start_at") @db.Timestamptz
   endAt           DateTime       @map("end_at") @db.Timestamptz
   status          ScheduleStatus @default(pending)
+  isManual        Boolean        @default(false) @map("is_manual")
+  dedupKey        String?        @map("dedup_key")
   ruleId          String?        @map("rule_id")
   encodeProfileId String?        @map("encode_profile_id")
+  createdByUserId String?        @map("created_by_user_id")
   failureReason   String?        @map("failure_reason")
+  marginStartSec  Int            @default(0) @map("margin_start_sec")
+  marginEndSec    Int            @default(0) @map("margin_end_sec")
+  customTime      Boolean        @default(false) @map("custom_time")
   createdAt       DateTime       @default(now()) @map("created_at")
   updatedAt       DateTime       @updatedAt @map("updated_at")
 
   recording     Recording?
   rule          RecordingRule? @relation(fields: [ruleId], references: [id], onDelete: SetNull)
   encodeProfile EncodeProfile? @relation(fields: [encodeProfileId], references: [id], onDelete: SetNull)
+  createdByUser User?          @relation(fields: [createdByUserId], references: [id], onDelete: SetNull)
 
   @@unique([ruleId, programId])
   @@index([status, startAt])
   @@index([ruleId])
+  @@index([ruleId, status, startAt])
+  @@index([programId])
   @@index([encodeProfileId])
+  @@index([createdByUserId])
   @@map("recording_schedules")
 }
 
@@ -192,13 +221,93 @@ model Recording {
   durationSec  Int?            @map("duration_sec")
   thumbnailUrl String?         @map("thumbnail_url")
   status       RecordingStatus
+  /// User-set flag exempting the recording from retention/deletion.
+  protected    Boolean         @default(false)
+  /// True when the recording was salvaged/interrupted (status stays 'completed').
+  isPartial    Boolean         @default(false) @map("is_partial")
+  warningReason String?        @map("warning_reason")
+  /// Internal only: in-progress `.tmp.ts` path. Never exposed via the API.
+  tempFilePath String?         @map("temp_file_path")
+  /// Cumulative MPEG-TS packet diagnostics captured inline during recording (clamped to INT32_MAX).
+  dropCount        Int     @default(0) @map("drop_count")
+  errorCount       Int     @default(0) @map("error_count")
+  scrambleCount    Int     @default(0) @map("scramble_count")
+  /// Set after a post-recording EncodeJob replaces the recording's media file.
+  encodedProfileId String? @map("encoded_profile_id")
+  /// Internal only: preserved pre-encode file path when deleteOriginal=false. Never exposed via the API.
+  originalFilePath String? @map("original_file_path")
   createdAt    DateTime        @default(now()) @map("created_at")
   updatedAt    DateTime        @updatedAt @map("updated_at")
 
-  schedule RecordingSchedule @relation(fields: [scheduleId], references: [id])
+  schedule       RecordingSchedule   @relation(fields: [scheduleId], references: [id])
+  encodedProfile EncodeProfile?      @relation(fields: [encodedProfileId], references: [id], onDelete: SetNull)
+  playbacks      RecordingPlayback[]
+  encodeJobs     EncodeJob[]
 
   @@index([status, startedAt])
+  @@index([startedAt(sort: Desc)])
+  @@index([encodedProfileId])
   @@map("recordings")
+}
+
+/// Per-scope resume position / watch history (Phase 2).
+/// DB-only invariant (raw SQL, not expressible in Prisma DSL):
+///   CHECK ("scope_key" = COALESCE("user_id", '__anonymous__'))  -- recording_playbacks_scope_key_chk
+model RecordingPlayback {
+  id                String   @id @default(uuid())
+  recordingId       String   @map("recording_id")
+  userId            String?  @map("user_id")
+  /// userId when authenticated, '__anonymous__' when AUTH_MODE=disabled without a user.
+  scopeKey          String   @map("scope_key")
+  positionSec       Float    @default(0) @map("position_sec")
+  durationSec       Float?   @map("duration_sec")
+  completed         Boolean  @default(false)
+  /// Optional monotonic client timestamp (epoch ms) guarding against out-of-order PATCH delivery.
+  clientUpdatedAtMs BigInt?  @map("client_updated_at_ms")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  recording Recording @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+  user      User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([recordingId, scopeKey])
+  @@index([scopeKey, updatedAt(sort: Desc), id(sort: Desc)])
+  @@index([userId])
+  @@map("recording_playbacks")
+}
+
+/// Post-recording encode queue (Phase 2).
+/// DB-only invariant (raw SQL partial unique index, NEVER drop it in `prisma migrate dev`):
+///   encode_jobs_active_recording_id_idx ON (recording_id) WHERE status IN ('pending', 'running')
+model EncodeJob {
+  id                         String           @id @default(uuid())
+  recordingId                String           @map("recording_id")
+  profileId                  String?          @map("profile_id")
+  timing                     RuleEncodeTiming @default(immediate)
+  status                     EncodeJobStatus  @default(pending)
+  /// Percent (0..100).
+  progress                   Float            @default(0)
+  deleteOriginal             Boolean          @default(false) @map("delete_original")
+  outputPath                 String?          @map("output_path")
+  /// Internal only: in-progress temp encode path for boot crash recovery. Never exposed via the API.
+  tempOutputPath             String?          @map("temp_output_path")
+  /// Internal only: durable paths awaiting lease-safe unlink after swap (swept on drain & boot).
+  pendingOriginalDeletePaths String[]         @default([]) @map("pending_original_delete_paths")
+  originalSizeBytes          BigInt?          @map("original_size_bytes")
+  encodedSizeBytes           BigInt?          @map("encoded_size_bytes")
+  errorReason                String?          @map("error_reason")
+  startedAt                  DateTime?        @map("started_at") @db.Timestamptz
+  completedAt                DateTime?        @map("completed_at") @db.Timestamptz
+  createdAt                  DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                  DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+
+  recording Recording      @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+  profile   EncodeProfile? @relation(fields: [profileId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([recordingId])
+  @@index([profileId])
+  @@map("encode_jobs")
 }
 
 model BenchmarkLog {
@@ -221,4 +330,160 @@ model BenchmarkLog {
   @@index([createdAt])
   @@index([profileId])
   @@map("benchmark_logs")
+}
+
+enum UserRole {
+  admin
+  member
+}
+
+enum QuickConnectStatus {
+  pending
+  authorized
+  consumed
+  expired
+}
+
+model User {
+  id           String   @id @default(uuid())
+  username     String   @unique
+  displayName  String   @map("display_name")
+  passwordHash String   @map("password_hash")
+  /// Email OTP sign-in address, stored normalized (trimmed, lowercase ASCII). Always null for admins.
+  email        String?  @unique
+  role         UserRole @default(member)
+  disabled     Boolean  @default(false)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  sessions             UserSession[]
+  quickConnectRequests QuickConnectRequest[]
+  emailOtpChallenges   EmailOtpChallenge[]
+  emailOtpLimit        EmailOtpLimit?
+  recordingRules       RecordingRule[]
+  recordingSchedules   RecordingSchedule[]
+  recordingPlaybacks   RecordingPlayback[]
+
+  @@index([role])
+  @@map("users")
+}
+
+model UserSession {
+  id         String    @id @default(uuid())
+  userId     String    @map("user_id")
+  tokenHash  String    @unique @map("token_hash")
+  deviceName String    @map("device_name")
+  platform   String
+  clientName String    @map("client_name")
+  lastUsedAt DateTime  @default(now()) @map("last_used_at") @db.Timestamptz
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("user_sessions")
+}
+
+model QuickConnectRequest {
+  id           String             @id @default(uuid())
+  secretHash   String             @unique @map("secret_hash")
+  code         String             @unique
+  deviceName   String             @map("device_name")
+  platform     String
+  clientName   String             @map("client_name")
+  status       QuickConnectStatus @default(pending)
+  userId       String?            @map("user_id")
+  expiresAt    DateTime           @map("expires_at") @db.Timestamptz
+  authorizedAt DateTime?          @map("authorized_at") @db.Timestamptz
+  consumedAt   DateTime?          @map("consumed_at") @db.Timestamptz
+  createdAt    DateTime           @default(now()) @map("created_at")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, expiresAt])
+  @@index([userId])
+  @@map("quick_connect_requests")
+}
+
+/// One emailed sign-in code. Neither the raw challenge ID nor the code is stored.
+model EmailOtpChallenge {
+  id            String   @id @default(uuid())
+  challengeHash String   @unique @map("challenge_hash")
+  userId        String   @map("user_id")
+  /// HMAC over the challenge ID, user ID, email and code.
+  codeHash      String   @map("code_hash")
+  attempts      Int      @default(0)
+  deviceName    String   @map("device_name")
+  platform      String
+  clientName    String   @map("client_name")
+  expiresAt     DateTime @map("expires_at") @db.Timestamptz
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("email_otp_challenges")
+}
+
+/// Per-user send and failed-guess counters. They outlive challenges and server restarts.
+model EmailOtpLimit {
+  userId              String    @id @map("user_id")
+  lastSentAt          DateTime? @map("last_sent_at") @db.Timestamptz
+  sendCount           Int       @default(0) @map("send_count")
+  sendWindowStartedAt DateTime? @map("send_window_started_at") @db.Timestamptz
+  failCount           Int       @default(0) @map("fail_count")
+  failWindowStartedAt DateTime? @map("fail_window_started_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("email_otp_limits")
+}
+
+/// One code mailed to an address that had no account yet (EMAIL_OTP_AUTO_PROVISION). There is no user to
+/// hang limits on, so rows stay for the whole 24-hour limit window and double as the per-address and
+/// server-wide counters. Redeeming or invalidating a code only moves `expiresAt` to now.
+model EmailOtpSignup {
+  id            String   @id @default(uuid())
+  challengeHash String   @unique @map("challenge_hash")
+  /// Normalized like User.email.
+  email         String
+  /// HMAC over the challenge ID, email and code.
+  codeHash      String   @map("code_hash")
+  attempts      Int      @default(0)
+  deviceName    String   @map("device_name")
+  platform      String
+  clientName    String   @map("client_name")
+  expiresAt     DateTime @map("expires_at") @db.Timestamptz
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([email, createdAt])
+  @@index([createdAt])
+  @@map("email_otp_signups")
+}
+
+/// One-time authorization code of the Cloudflare Access browser sign-in. Only its hash is stored.
+model AccessAuthCode {
+  id            String   @id @default(uuid())
+  codeHash      String   @unique @map("code_hash")
+  /// Address from the verified Access token, normalized like User.email.
+  email         String
+  /// PKCE S256 challenge.
+  codeChallenge String   @map("code_challenge")
+  expiresAt     DateTime @map("expires_at") @db.Timestamptz
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([email, createdAt])
+  @@index([expiresAt])
+  @@map("access_auth_codes")
+}
+
+model ServerSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("server_settings")
 }

@@ -3,8 +3,13 @@
 // DB persistence tests use the real Prisma client (same pattern as recording-rules.test.ts).
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { prisma } from '../lib/prisma'
-import { benchmarkProfile, isBenchmarkBusy, MIN_REALTIME_FPS, REASON_MAX_CHARS } from './encode-benchmark'
+import { prisma } from '@server/lib/prisma'
+import {
+  benchmarkProfile,
+  isBenchmarkBusy,
+  MIN_REALTIME_FPS,
+  REASON_MAX_CHARS
+} from '@server/services/encode-benchmark'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -266,6 +271,21 @@ describe('persistence: successful run inserts a BenchmarkLog row with ok=true', 
       restore()
     }
   })
+})
+
+describe('persistence: qsv and amf persist as their own DB enum values', () => {
+  for (const hwAccel of ['qsv', 'amf'] as const) {
+    test(`hwAccel=${hwAccel} → row.hwAccel === '${hwAccel}' (no longer downgraded to cpu)`, async () => {
+      const restore = withSpawnStub(() => fakeProc([progressLine(45.3)], 0))
+      try {
+        await benchmarkProfile({ ...BENCH_OPTS, hwAccel })
+        const row = await prisma.benchmarkLog.findFirstOrThrow()
+        expect(row.hwAccel).toBe(hwAccel)
+      } finally {
+        restore()
+      }
+    })
+  }
 })
 
 describe('persistence: failed run (exit 1) inserts row with ok=false and reason set', () => {

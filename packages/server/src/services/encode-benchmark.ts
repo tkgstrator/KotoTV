@@ -2,9 +2,11 @@
 // Single-flight: only one benchmark may run at a time (server-wide).
 // Persistence: every run writes a BenchmarkLog row and prunes to the last 100.
 
-import { type BenchmarkArgsOptions, buildBenchmarkArgs } from '../lib/ffmpeg'
-import { logger } from '../lib/logger'
-import { prisma } from '../lib/prisma'
+import { type BenchmarkArgsOptions, buildBenchmarkArgs } from '@server/lib/ffmpeg'
+import { type DbHwAccel, fromFfmpegHwAccel } from '@server/lib/ffmpeg-video'
+import { logger } from '@server/lib/logger'
+import { prisma } from '@server/lib/prisma'
+import { notifyEncodeActivityChanged } from '@server/services/encode-hooks'
 
 export type BenchmarkResult = {
   ok: boolean
@@ -41,9 +43,8 @@ export function isBenchmarkBusy(): boolean {
 }
 
 export type BenchmarkProfileOpts = BenchmarkArgsOptions & {
-  // DB-layer hwAccel — 'cpu' maps to ffmpeg's 'none'; 'qsv' is not in the DB enum
-  // so it maps to 'cpu' for storage purposes.
-  dbHwAccel?: 'cpu' | 'nvenc' | 'vaapi'
+  // DB-layer hwAccel — 'cpu' maps to ffmpeg's 'none'; every other backend is identical.
+  dbHwAccel?: DbHwAccel
   codec: 'avc' | 'hevc'
   rateControl: 'cbr' | 'vbr' | 'cqp'
   resolution: 'hd1080' | 'hd720' | 'sd480'
@@ -58,7 +59,7 @@ export type BenchmarkProfileOpts = BenchmarkArgsOptions & {
  * Throws Error('benchmark_busy') if another run is already in progress.
  * The HTTP route translates this to HTTP 409.
  *
- * @param opts  FFmpeg benchmark options (hwAccel is the ffmpeg type: 'none'|'nvenc'|'qsv'|'vaapi').
+ * @param opts  FFmpeg benchmark options (hwAccel is the ffmpeg type: 'none'|'nvenc'|'qsv'|'vaapi'|'amf').
  * @param overrides  Test-only overrides (timeoutMs).
  */
 export async function benchmarkProfile(
@@ -68,7 +69,11 @@ export async function benchmarkProfile(
   if (running !== null) throw new Error('benchmark_busy')
   running = runOnce(opts, overrides?.timeoutMs ?? DEFAULT_BENCH_TIMEOUT_MS).finally(() => {
     running = null
+    // Benchmark end frees the encoder: let the encode queue resume idle jobs.
+    notifyEncodeActivityChanged()
   })
+  // Benchmark start makes the server busy: let the encode queue preempt `idle` jobs.
+  notifyEncodeActivityChanged()
   return running
 }
 
@@ -127,20 +132,24 @@ async function runOnce(opts: BenchmarkProfileOpts, timeoutMs: number): Promise<B
   } catch (err) {
     if ((err as Error).message === 'timeout') {
       timedOut = true
-      // Two-stage kill: SIGTERM first, then SIGKILL after 1 s.
+      // Two-stage kill: SIGTERM first, escalate to SIGKILL only if still alive after 1 s.
       try {
         proc.kill('SIGTERM')
       } catch {
         // already exited
       }
-      await new Promise((resolve) => setTimeout(resolve, 1000))
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        // already dead
+      const exitedAfterTerm = await Promise.race([
+        proc.exited.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1_000))
+      ])
+      if (!exitedAfterTerm) {
+        try {
+          proc.kill('SIGKILL')
+        } catch {
+          // already dead
+        }
+        await proc.exited.catch(() => {})
       }
-      // Wait for the process to actually exit before returning.
-      await proc.exited.catch(() => {})
     }
   } finally {
     clearTimeout(timeoutHandle)
@@ -180,10 +189,8 @@ async function runOnce(opts: BenchmarkProfileOpts, timeoutMs: number): Promise<B
 }
 
 async function persistResult(opts: BenchmarkProfileOpts, result: BenchmarkResult): Promise<void> {
-  // Map ffmpeg HwAccel ('none'/'qsv') to the DB HwAccelType enum ('cpu'/'vaapi').
-  // 'qsv' is not in the DB enum; store as 'cpu' (best approximation for history).
-  const dbHwAccel: 'cpu' | 'nvenc' | 'vaapi' =
-    opts.hwAccel === 'nvenc' ? 'nvenc' : opts.hwAccel === 'vaapi' ? 'vaapi' : 'cpu'
+  // Map ffmpeg HwAccel to the DB HwAccelType enum ('none' -> 'cpu', others identical).
+  const dbHwAccel: DbHwAccel = fromFfmpegHwAccel(opts.hwAccel)
 
   await prisma.$transaction(async (tx) => {
     await tx.benchmarkLog.create({
@@ -228,10 +235,15 @@ async function pipeAndParseBenchmarkStderr(
   const reader = stderr.getReader()
   let buf = ''
 
+  const MAX_STDERR_LINES = 20
+
   function parseLine(line: string): void {
     if (!line.trim()) return
     childLogger.debug(line)
     linesBuffer.push(line)
+    if (linesBuffer.length > MAX_STDERR_LINES) {
+      linesBuffer.shift()
+    }
     STATS_RE.lastIndex = 0
     let last: RegExpExecArray | null = null
     for (;;) {

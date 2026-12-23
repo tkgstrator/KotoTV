@@ -1,75 +1,237 @@
-// Transcoder: wraps a single FFmpeg process fed from a Mirakc ReadableStream.
-// All encoder flag tuning lives in lib/ffmpeg.ts — never add flags here.
+// Transcoder: wraps a single FFmpeg process fed directly from a mirakc HTTP URL,
+// a local recording file, or a synthetic ReadableStream (MIRAKC_MOCK_STREAM).
+// All encoder flag tuning lives in lib/ffmpeg*.ts — never add flags here.
+// Process I/O helpers (stderr, stdin pump, playlist readiness) live in transcoder-io.ts.
 
-import { buildFfmpegArgs, type Codec, type HwAccel, type Quality } from '../lib/ffmpeg'
-import { logger } from '../lib/logger'
+import {
+  type AudioArgsOptions,
+  buildFfmpegArgs,
+  buildLlHlsFmp4Args,
+  buildMpegtsArgs,
+  type Codec,
+  type HwAccel,
+  type Quality
+} from '@server/lib/ffmpeg'
+import { logger } from '@server/lib/logger'
+import type { StreamMode } from '@server/schemas/stream.dto'
+import { LlHlsMuxer } from '@server/services/ll-hls-muxer'
+import { MpegtsHub } from '@server/services/mpegts-hub'
+import {
+  createStderrDiagnostics,
+  inspectStderrLine,
+  pipeStderrToLogger,
+  pumpStdinWithBackpressure,
+  settleWithin,
+  sleep,
+  type TranscoderStats,
+  transcoderExitError,
+  waitForDiskPlaylist
+} from '@server/services/transcoder-io'
 
-type DebugLogger = { debug: (msg: string | object, ...args: unknown[]) => void }
-
-export type TranscoderStats = {
-  frame: number
-  fps: number
-  bitrateKbps: number
-  droppedFrames: number
-  /** Unix timestamp (ms) when these stats were last updated. */
-  updatedAt: number
-}
+export type { TranscoderStats }
 
 export type TranscoderHandle = {
-  /** Kill FFmpeg, cancel the source stream, and wait for the process to exit. Idempotent. */
+  /** Gracefully terminate FFmpeg (SIGTERM -> 3s -> SIGKILL) and clean up. Idempotent. */
   abort: () => Promise<void>
   /** Resolves with the FFmpeg exit code when the process terminates. */
   exited: Promise<number>
-  /** Resolves when playlist.m3u8 exists in outputDir, or throws 'playlist_timeout'. */
+  /** Synchronous check whether FFmpeg has already exited. */
+  hasExited: () => boolean
+  /** Exit code once terminated, or null while running. */
+  getExitCode: () => number | null
+  /** Resolves when playlist.m3u8 exists in outputDir; rejects early if FFmpeg dies or times out. */
   waitForPlaylist: (timeoutMs: number) => Promise<void>
   /** Returns a snapshot of the latest FFmpeg progress stats. Always safe to call. */
   getStats: () => TranscoderStats
+  /** Present when mode === 'll-hls'. */
+  llHls?: LlHlsMuxer
+  /** Present when mode === 'mpegts'. */
+  mpegts?: MpegtsHub
 }
 
-export type StartTranscoderOpts = {
+export type StartTranscoderOpts = AudioArgsOptions & {
   sessionId: string
   /** Absolute path to the session output directory. Must exist before calling. */
   outputDir: string
-  /** Mirakc MPEG-TS ReadableStream — will be pumped into FFmpeg stdin. */
-  source: ReadableStream<Uint8Array>
+  /** Direct mirakc HTTP stream URL (preferred for live). */
+  inputUrl?: string
+  /** Fallback MPEG-TS ReadableStream (used when MIRAKC_MOCK_STREAM=true). */
+  source?: ReadableStream<Uint8Array>
+  /** Optional cleanup callback for mock source. */
+  cancelSource?: () => Promise<void>
   hwAccel: HwAccel
   codec: Codec
   quality: Quality
+  /** Live delivery mode (default 'hls'). */
+  mode?: StreamMode
 }
 
-// FFmpeg progress updates use `\r` as their line separator; multiple progress
-// frames often arrive concatenated in one `\n`-terminated line. We therefore
-// scan the whole line with a /g regex and keep the LAST match (most recent
-// progress). In HLS mode FFmpeg reports bitrate=N/A, so the bitrate capture
-// is optional; stream-manager falls back to the configured target bitrate.
-const STATS_RE =
-  /frame=\s*(\d+)\s+fps=\s*([\d.]+)\s+q=\S+(?:\s+L?size=\s*\S+\s+time=\S+\s+bitrate=\s*(?:([\d.]+)kbits\/s|N\/A))?(?:.*?drop(?:ped)?=\s*(\d+))?/g
+export type StartFileTranscoderOpts = {
+  sessionId: string
+  outputDir: string
+  args: string[]
+  /** Chase playback: growing `.tmp.ts` bytes piped into stdin (args must read `pipe:0`). */
+  source?: ReadableStream<Uint8Array>
+  /** Idempotent cleanup of `source` (closes the chase tailer's file handle). */
+  cancelSource?: () => Promise<void>
+}
+
+const KILL_GRACE_MS = 3_000
+const PUMP_SETTLE_MS = 1_000
+const STDERR_SETTLE_MS = 500
+
+function audioArgsOf(opts: AudioArgsOptions): AudioArgsOptions {
+  return {
+    ...(opts.audioTrackIndex !== undefined ? { audioTrackIndex: opts.audioTrackIndex } : {}),
+    ...(opts.dualMonoMode !== undefined ? { dualMonoMode: opts.dualMonoMode } : {}),
+    ...(opts.enableAacDualMono !== undefined ? { enableAacDualMono: opts.enableAacDualMono } : {})
+  }
+}
 
 /**
- * Spawn FFmpeg, pipe `source` into stdin, and return control handles.
- *
- * The caller owns the session directory; this function does NOT mkdir.
- * On abort the source stream is cancelled before proc.kill() to prevent
- * the pump IIFE from racing against a closed stdin.
+ * Spawn FFmpeg for a live HLS session.
+ * Uses direct HTTP URL input when `inputUrl` is supplied; falls back to stdin
+ * pipe only for `source` (synthetic mock streams).
  */
 export function startTranscoder(opts: StartTranscoderOpts): TranscoderHandle {
-  const { sessionId, outputDir, source, hwAccel, codec, quality } = opts
+  const { sessionId, outputDir, inputUrl, source, cancelSource, hwAccel, codec, quality, mode = 'hls' } = opts
+  const audio = audioArgsOf(opts)
 
-  const childLogger = logger.child({ module: 'transcoder', sessionId })
+  if (mode === 'll-hls') {
+    const args = buildLlHlsFmp4Args({
+      ...audio,
+      hwAccel,
+      codec,
+      quality,
+      ...(inputUrl !== undefined ? { inputUrl } : {})
+    })
+    return spawnFfmpegTranscoder({
+      moduleName: 'transcoder-llhls',
+      sessionId,
+      outputDir,
+      args,
+      llHls: new LlHlsMuxer(),
+      ...(!inputUrl && source !== undefined ? { source } : {}),
+      ...(!inputUrl && cancelSource !== undefined ? { cancelSource } : {})
+    })
+  }
 
-  const args = buildFfmpegArgs({ hwAccel, codec, quality, outputDir })
+  if (mode === 'mpegts') {
+    const args = buildMpegtsArgs({
+      ...audio,
+      hwAccel,
+      codec,
+      quality,
+      ...(inputUrl !== undefined ? { inputUrl } : {})
+    })
+    return spawnFfmpegTranscoder({
+      moduleName: 'transcoder-mpegts',
+      sessionId,
+      outputDir,
+      args,
+      mpegts: new MpegtsHub(),
+      ...(!inputUrl && source !== undefined ? { source } : {}),
+      ...(!inputUrl && cancelSource !== undefined ? { cancelSource } : {})
+    })
+  }
+
+  const isLow = mode === 'hls-low'
+  const args = buildFfmpegArgs({
+    ...audio,
+    hwAccel,
+    codec,
+    quality,
+    outputDir,
+    segmentSeconds: isLow ? 1 : 2,
+    listSize: isLow ? 8 : 6,
+    lowLatency: isLow,
+    ...(inputUrl !== undefined ? { inputUrl } : {})
+  })
+  return spawnFfmpegTranscoder({
+    moduleName: 'transcoder',
+    sessionId,
+    outputDir,
+    args,
+    minPlaylistSegments: 2,
+    ...(!inputUrl && source !== undefined ? { source } : {}),
+    ...(!inputUrl && cancelSource !== undefined ? { cancelSource } : {})
+  })
+}
+
+/**
+ * Spawn FFmpeg for a file-backed VOD HLS transcode (no stdin pipe), or a chase transcode fed from
+ * `source` through stdin with chunk-flushed backpressure.
+ */
+export function startFileTranscoder(opts: StartFileTranscoderOpts): TranscoderHandle {
+  return spawnFfmpegTranscoder({
+    moduleName: opts.source ? 'transcoder-chase' : 'transcoder-recording',
+    sessionId: opts.sessionId,
+    outputDir: opts.outputDir,
+    args: opts.args,
+    ...(opts.source !== undefined ? { source: opts.source } : {}),
+    ...(opts.cancelSource !== undefined ? { cancelSource: opts.cancelSource } : {})
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Shared process wrapper
+// ---------------------------------------------------------------------------
+
+function spawnFfmpegTranscoder(opts: {
+  moduleName: string
+  sessionId: string
+  outputDir: string
+  args: string[]
+  minPlaylistSegments?: number
+  llHls?: LlHlsMuxer
+  mpegts?: MpegtsHub
+  source?: ReadableStream<Uint8Array>
+  cancelSource?: () => Promise<void>
+}): TranscoderHandle {
+  const { moduleName, sessionId, outputDir, args, minPlaylistSegments = 1, llHls, mpegts, source, cancelSource } = opts
+  const childLogger = logger.child({ module: moduleName, sessionId })
 
   childLogger.debug({ args }, 'spawning ffmpeg')
 
+  const needsStdout = Boolean(llHls || mpegts)
   const proc = Bun.spawn(['ffmpeg', ...args], {
-    stdin: 'pipe',
-    stdout: 'ignore',
+    stdin: source ? 'pipe' : 'ignore',
+    stdout: needsStdout ? 'pipe' : 'ignore',
     stderr: 'pipe'
-    // onExit fires after the process actually terminates; the `exited`
-    // promise below also resolves at that point.
   })
 
-  // Mutable stats snapshot — updated by the stderr parser as lines arrive.
+  if (needsStdout && proc.stdout && typeof proc.stdout !== 'number') {
+    const stdoutReader = proc.stdout.getReader()
+    const stdoutPump = (async () => {
+      try {
+        for (;;) {
+          const { value, done } = await stdoutReader.read()
+          if (done) break
+          if (value && value.length > 0) {
+            llHls?.push(value)
+            mpegts?.push(value)
+          }
+        }
+      } catch (err) {
+        childLogger.debug({ err }, 'stdout pump error')
+      } finally {
+        llHls?.close()
+        mpegts?.close()
+      }
+    })()
+    stdoutPump.catch(() => {})
+  }
+
+  let exitedFlag = false
+  let exitCodeValue: number | null = null
+  const diag = createStderrDiagnostics()
+
+  const exited = proc.exited.then((code) => {
+    exitedFlag = true
+    exitCodeValue = code
+    return code
+  })
+
   let latestStats: TranscoderStats = {
     frame: 0,
     fps: 0,
@@ -78,139 +240,97 @@ export function startTranscoder(opts: StartTranscoderOpts): TranscoderHandle {
     updatedAt: Date.now()
   }
 
-  // Pipe stderr to pino at debug level and parse progress stats.
-  // We do not await this; it runs concurrently and is best-effort.
-  pipeStderrToLogger(proc.stderr, childLogger, (line) => {
-    // A single stderr "line" can contain many \r-separated progress updates.
-    // Iterate with /g and keep the latest one with a non-zero fps (skips the
-    // initial `fps=0.0` that FFmpeg emits before any frames have been encoded).
-    STATS_RE.lastIndex = 0
-    let last: RegExpExecArray | null = null
-    while (true) {
-      const m = STATS_RE.exec(line)
-      if (m === null) break
-      if (Number.parseFloat(m[2] ?? '0') > 0) last = m
-    }
-    if (last) {
-      latestStats = {
-        frame: Number.parseInt(last[1] ?? '0', 10),
-        fps: Math.round(Number.parseFloat(last[2] ?? '0')),
-        bitrateKbps: last[3] !== undefined ? Math.round(Number.parseFloat(last[3])) : latestStats.bitrateKbps,
-        droppedFrames: last[4] !== undefined ? Number.parseInt(last[4], 10) : latestStats.droppedFrames,
-        updatedAt: Date.now()
-      }
-    }
+  const stderrDone = pipeStderrToLogger(proc.stderr, childLogger, (line) => {
+    const next = inspectStderrLine(line, diag, latestStats)
+    if (next) latestStats = next
   })
 
-  // Pump source bytes into FFmpeg stdin, respecting backpressure.
-  // Runs in a detached async IIFE; errors are logged but do not propagate
-  // (the caller detects failure via `waitForPlaylist` or `exited`).
   let aborted = false
-  const reader = source.getReader()
+  const reader = source ? source.getReader() : null
+  let pumpDone: Promise<unknown> = Promise.resolve()
+  let teardownPromise: Promise<void> | null = null
 
-  const pumpDone = (async () => {
-    try {
-      for (;;) {
-        const { value, done } = await reader.read()
-        if (done) break
-        if (aborted) break
-        // Await every write to respect Bun's stdin backpressure.
-        await proc.stdin.write(value)
+  // One idempotent teardown for abort(), process exit and stdin failure: stop the pump, release the
+  // source (chase tailer awaits its in-flight read before closing the fd), terminate + reap FFmpeg,
+  // drain stderr and close the in-memory muxers.
+  const teardown = (): Promise<void> => {
+    if (teardownPromise) return teardownPromise
+    teardownPromise = (async () => {
+      aborted = true
+      if (reader) await reader.cancel().catch(() => {})
+      await settleWithin(pumpDone, PUMP_SETTLE_MS)
+      if (cancelSource) await cancelSource().catch(() => {})
+
+      if (!exitedFlag) {
+        try {
+          proc.kill('SIGTERM')
+        } catch {
+          // already exited
+        }
+        const terminated = await Promise.race([exited.then(() => true), sleep(KILL_GRACE_MS).then(() => false)])
+        if (!terminated && !exitedFlag) {
+          try {
+            proc.kill('SIGKILL')
+          } catch {
+            // already dead
+          }
+        }
       }
-    } catch (err) {
-      childLogger.debug({ err }, 'stdin pump error')
-    } finally {
-      try {
-        proc.stdin.end()
-      } catch {
-        // stdin may already be closed if FFmpeg exited
-      }
-    }
-  })()
 
-  // Ensure pumpDone is never an unhandled rejection
-  pumpDone.catch(() => {})
-
-  // Tracks whether abort() has been called so it is idempotent.
-  let abortCalled = false
-
-  const abort = async (): Promise<void> => {
-    if (abortCalled) return
-    abortCalled = true
-    aborted = true
-
-    // Cancel the reader first so the pump IIFE unblocks and closes stdin.
-    try {
-      await reader.cancel()
-    } catch {
-      // Already cancelled or stream already done
-    }
-
-    try {
-      proc.kill()
-    } catch {
-      // Process may already have exited
-    }
-
-    await proc.exited
+      await exited.catch(() => {})
+      await settleWithin(stderrDone, STDERR_SETTLE_MS)
+      llHls?.close()
+      mpegts?.close()
+    })()
+    return teardownPromise
   }
 
-  const playlistPath = `${outputDir}/playlist.m3u8`
+  if (reader && proc.stdin && typeof proc.stdin !== 'number') {
+    const pump = pumpStdinWithBackpressure(reader, proc.stdin, () => aborted, childLogger)
+    pumpDone = pump
+    pump.then((result) => {
+      if (result === 'error' && !exitedFlag) {
+        childLogger.warn('stdin pump failed — tearing down ffmpeg')
+        void teardown()
+      }
+    })
+  }
+
+  // Natural exit also releases the source (closes the chase fd) and reaps stderr.
+  exited.then(() => {
+    void teardown()
+  })
+
+  const abort = (): Promise<void> => teardown()
+
+  const exitError = () => transcoderExitError(diag, exitCodeValue)
 
   const waitForPlaylist = async (timeoutMs: number): Promise<void> => {
-    const deadline = Date.now() + timeoutMs
-    while (Date.now() < deadline) {
-      if (await Bun.file(playlistPath).exists()) return
-      await sleep(100)
+    const muxer = llHls ?? mpegts
+    if (muxer) {
+      const ok = await Promise.race([muxer.waitForReady(timeoutMs), exited.then(() => false)])
+      if (ok) return
+      if (exitedFlag) throw exitError()
+      throw new Error('playlist_timeout')
     }
-    throw new Error('playlist_timeout')
+    await waitForDiskPlaylist({
+      playlistPath: `${outputDir}/playlist.m3u8`,
+      minSegments: minPlaylistSegments,
+      timeoutMs,
+      exited,
+      hasExited: () => exitedFlag,
+      exitError
+    })
   }
 
   return {
     abort,
-    exited: proc.exited,
+    exited,
+    hasExited: () => exitedFlag,
+    getExitCode: () => exitCodeValue,
     waitForPlaylist,
-    getStats: () => ({ ...latestStats })
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-async function pipeStderrToLogger(
-  stderr: ReadableStream<Uint8Array>,
-  childLogger: DebugLogger,
-  onLine?: (line: string) => void
-): Promise<void> {
-  const decoder = new TextDecoder()
-  const reader = stderr.getReader()
-  let buffer = ''
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      // Emit complete lines; keep the incomplete tail in buffer.
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.trim()) {
-          childLogger.debug(line)
-          onLine?.(line)
-        }
-      }
-    }
-    // Flush any remaining partial line
-    if (buffer.trim()) {
-      childLogger.debug(buffer)
-      onLine?.(buffer)
-    }
-  } catch {
-    // Stream closed abruptly; nothing to do
+    getStats: () => ({ ...latestStats }),
+    ...(llHls ? { llHls } : {}),
+    ...(mpegts ? { mpegts } : {})
   }
 }

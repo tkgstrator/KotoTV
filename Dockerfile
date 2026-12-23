@@ -2,8 +2,11 @@
 # Values: none | nvenc | qsv | vaapi
 ARG HW_ACCEL=none
 
+# ─── Bun binary source (glibc, matches all Debian/Ubuntu runtime stages) ──────
+FROM oven/bun:1-slim AS bun-bin
+
 # ─── Stage 1: Full install (client build needs devDependencies) ──────────────
-FROM oven/bun:1-alpine AS deps
+FROM oven/bun:1-slim AS deps
 
 WORKDIR /app
 
@@ -15,7 +18,7 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile
 
 # ─── Stage 2: Production-only dependencies ───────────────────────────────────
-FROM oven/bun:1-alpine AS prod-deps
+FROM oven/bun:1-slim AS prod-deps
 
 WORKDIR /app
 
@@ -26,7 +29,7 @@ COPY packages/client/package.json packages/client/
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile --production
 
-# ─── Stage 3: Prisma generate (uses locked workspace deps + schema) ─────────────────────
+# ─── Stage 3: Prisma generate (uses locked workspace deps + schema) ──────────
 FROM deps AS prisma-generate
 
 COPY packages/server packages/server
@@ -44,11 +47,13 @@ COPY packages/client packages/client
 
 RUN bun run --cwd packages/client build
 
-# ─── Runtime base: none — Alpine + software FFmpeg ───────────────────────────
-FROM oven/bun:1-alpine AS runtime-none
+# ─── Runtime base: none — Debian slim + software FFmpeg ──────────────────────
+FROM oven/bun:1-slim AS runtime-none
 
-RUN --mount=type=cache,target=/etc/apk/cache \
-    apk add ffmpeg
+RUN --mount=type=cache,target=/var/cache/apt \
+    --mount=type=cache,target=/var/lib/apt/lists \
+    apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates ffmpeg
 
 # ─── Runtime base: nvenc — NVIDIA CUDA + FFmpeg ──────────────────────────────
 FROM nvidia/cuda:12.4.1-base-ubuntu22.04 AS runtime-nvenc
@@ -56,9 +61,10 @@ FROM nvidia/cuda:12.4.1-base-ubuntu22.04 AS runtime-nvenc
 RUN --mount=type=cache,target=/var/cache/apt \
     --mount=type=cache,target=/var/lib/apt/lists \
     apt-get update && apt-get install -y --no-install-recommends \
-        curl unzip ffmpeg \
-    && curl -fsSL https://bun.sh/install | bash \
-    && mv /root/.bun/bin/bun /usr/local/bin/bun
+        ca-certificates ffmpeg
+
+COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=bun-bin /usr/local/bin/bunx /usr/local/bin/bunx
 
 # ─── Runtime base: qsv — Intel QSV / VA-API ─────────────────────────────────
 FROM debian:bookworm-slim AS runtime-qsv
@@ -66,10 +72,11 @@ FROM debian:bookworm-slim AS runtime-qsv
 RUN --mount=type=cache,target=/var/cache/apt \
     --mount=type=cache,target=/var/lib/apt/lists \
     apt-get update && apt-get install -y --no-install-recommends \
-        curl unzip ffmpeg \
-        intel-media-va-driver-non-free libva-drm2 libva2 \
-    && curl -fsSL https://bun.sh/install | bash \
-    && mv /root/.bun/bin/bun /usr/local/bin/bun
+        ca-certificates ffmpeg \
+        intel-media-va-driver-non-free libva-drm2 libva2
+
+COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=bun-bin /usr/local/bin/bunx /usr/local/bin/bunx
 
 # ─── Runtime base: vaapi — Mesa VA-API (AMD / generic) ───────────────────────
 FROM debian:bookworm-slim AS runtime-vaapi
@@ -77,10 +84,11 @@ FROM debian:bookworm-slim AS runtime-vaapi
 RUN --mount=type=cache,target=/var/cache/apt \
     --mount=type=cache,target=/var/lib/apt/lists \
     apt-get update && apt-get install -y --no-install-recommends \
-        curl unzip ffmpeg \
-        libva-drm2 libva2 mesa-va-drivers \
-    && curl -fsSL https://bun.sh/install | bash \
-    && mv /root/.bun/bin/bun /usr/local/bin/bun
+        ca-certificates ffmpeg \
+        libva-drm2 libva2 mesa-va-drivers
+
+COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=bun-bin /usr/local/bin/bunx /usr/local/bin/bunx
 
 # ─── Final runtime ───────────────────────────────────────────────────────────
 FROM runtime-${HW_ACCEL} AS runtime
@@ -100,15 +108,19 @@ COPY packages/server packages/server
 # Prisma 7 writes the client to the schema's configured source directory.
 COPY --from=prisma-generate /app/packages/server/src/generated/prisma packages/server/src/generated/prisma
 
-RUN mkdir -p /app/data/hls /app/data/recordings
-
 COPY entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh \
+    && groupadd --system --gid 10001 kototv \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /app --shell /usr/sbin/nologin kototv \
+    && mkdir -p /app/data/hls /app/data/recordings \
+    && chown -R 10001:10001 /app/data
 
 ARG BUILD_VERSION=dev
 ENV NODE_ENV=production
 ENV BUILD_VERSION=${BUILD_VERSION}
 EXPOSE 11575
+
+USER kototv
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["bun", "run", "--cwd", "packages/server", "start"]

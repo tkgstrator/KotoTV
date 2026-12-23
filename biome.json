@@ -34,7 +34,47 @@
       },
       "style": {
         "useImportType": "error",
-        "useConst": "error"
+        "useConst": "error",
+        "useFilenamingConvention": {
+          "level": "error",
+          "options": {
+            "strictCase": false,
+            "requireAscii": true,
+            "filenameCases": ["kebab-case"]
+          }
+        },
+        "noRestrictedImports": {
+          "level": "error",
+          "options": {
+            "patterns": [
+              {
+                "group": ["./*", "../*", ".", ".."],
+                "message": "Use @/ (client) or @server/ (server) path aliases instead of relative imports."
+              },
+              {
+                "group": [
+                  "@/**/*.js",
+                  "@/**/*.jsx",
+                  "@/**/*.ts",
+                  "@/**/*.tsx",
+                  "@server/**/*.js",
+                  "@server/**/*.jsx",
+                  "@server/**/*.ts",
+                  "@server/**/*.tsx",
+                  "./**/*.js",
+                  "./**/*.jsx",
+                  "./**/*.ts",
+                  "./**/*.tsx",
+                  "../**/*.js",
+                  "../**/*.jsx",
+                  "../**/*.ts",
+                  "../**/*.tsx"
+                ],
+                "message": "Do not include .js/.ts file extensions in imports."
+              }
+            ]
+          }
+        }
       },
       "suspicious": {
         "noExplicitAny": "warn",
@@ -45,6 +85,60 @@
       }
     }
   },
+  "overrides": [
+    {
+      "includes": ["packages/client/src/routes/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "useFilenamingConvention": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "tests/**",
+        "packages/client/vite.config.ts",
+        "packages/client/vite-plugins/**",
+        "playwright.config.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@/**/*.js",
+                      "@/**/*.jsx",
+                      "@/**/*.ts",
+                      "@/**/*.tsx",
+                      "@server/**/*.js",
+                      "@server/**/*.jsx",
+                      "@server/**/*.ts",
+                      "@server/**/*.tsx",
+                      "./**/*.js",
+                      "./**/*.jsx",
+                      "./**/*.ts",
+                      "./**/*.tsx",
+                      "../**/*.js",
+                      "../**/*.jsx",
+                      "../**/*.ts",
+                      "../**/*.tsx"
+                    ],
+                    "message": "Do not include .js/.ts file extensions in imports."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "formatter": {
     "enabled": true,
     "formatWithErrors": false,

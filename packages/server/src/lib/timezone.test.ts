@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { getJstDayOfWeek, getJstMinutes } from './timezone'
+import { getJstDayOfWeek, getJstMinutes } from '@server/lib/timezone'
 
 // JST = UTC+9
 

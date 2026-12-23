@@ -1,6 +1,9 @@
-import { env } from '../lib/config'
-import { logger } from '../lib/logger'
-import type { MirakcProgram, MirakcService } from '../schemas/Channel.dto'
+import { env } from '@server/lib/config'
+import { logger } from '@server/lib/logger'
+import type { MirakcProgram, MirakcService } from '@server/schemas/channel.dto'
+import { buildMockPrograms, MOCK_SERVICES, MOCK_TUNERS, openMockStream } from '@server/services/mirakc-mock'
+
+export type ChannelType = 'GR' | 'BS' | 'CS' | 'SKY'
 
 export class MirakcError extends Error {
   constructor(
@@ -12,72 +15,20 @@ export class MirakcError extends Error {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Mock fixture — plausible Japanese broadcast lineup
-// ---------------------------------------------------------------------------
+const VALID_CHANNEL_ID_RE = /^\d{1,15}$/
 
-const MOCK_SERVICES: MirakcService[] = [
-  // GR (地上波)
-  { id: 1024, serviceId: 1024, networkId: 32736, type: 1, name: 'NHK総合', channel: { type: 'GR', channel: '27' } },
-  { id: 1025, serviceId: 1025, networkId: 32736, type: 1, name: 'NHKEテレ', channel: { type: 'GR', channel: '26' } },
-  { id: 1026, serviceId: 1026, networkId: 32736, type: 1, name: '日テレ', channel: { type: 'GR', channel: '25' } },
-  { id: 1027, serviceId: 1027, networkId: 32736, type: 1, name: 'TBS', channel: { type: 'GR', channel: '22' } },
-  { id: 1028, serviceId: 1028, networkId: 32736, type: 1, name: 'フジテレビ', channel: { type: 'GR', channel: '21' } },
-  { id: 1029, serviceId: 1029, networkId: 32736, type: 1, name: 'テレビ朝日', channel: { type: 'GR', channel: '24' } },
-  { id: 1030, serviceId: 1030, networkId: 32736, type: 1, name: 'テレビ東京', channel: { type: 'GR', channel: '23' } },
-  { id: 1031, serviceId: 1031, networkId: 32736, type: 1, name: 'TOKYO MX', channel: { type: 'GR', channel: '20' } },
-  // BS
-  { id: 400101, serviceId: 101, networkId: 4, type: 1, name: 'NHKBS', channel: { type: 'BS', channel: 'BS01_0' } },
-  { id: 400141, serviceId: 141, networkId: 4, type: 1, name: 'BS日テレ', channel: { type: 'BS', channel: 'BS13_0' } },
-  { id: 400151, serviceId: 151, networkId: 4, type: 1, name: 'BS朝日', channel: { type: 'BS', channel: 'BS15_0' } },
-  { id: 400161, serviceId: 161, networkId: 4, type: 1, name: 'BS-TBS', channel: { type: 'BS', channel: 'BS03_0' } },
-  { id: 400171, serviceId: 171, networkId: 4, type: 1, name: 'BSフジ', channel: { type: 'BS', channel: 'BS05_0' } },
-  { id: 400211, serviceId: 211, networkId: 4, type: 1, name: 'BS11', channel: { type: 'BS', channel: 'BS11_0' } },
-  // CS
-  { id: 6040, serviceId: 6040, networkId: 6, type: 1, name: 'CNNj', channel: { type: 'CS', channel: 'CS8' } },
-  { id: 6020, serviceId: 6020, networkId: 6, type: 1, name: 'アニマックス', channel: { type: 'CS', channel: 'CS6' } },
-  { id: 6030, serviceId: 6030, networkId: 6, type: 1, name: 'カートゥーンNW', channel: { type: 'CS', channel: 'CS7' } },
-  { id: 6090, serviceId: 6090, networkId: 6, type: 1, name: 'GAORA SPORTS', channel: { type: 'CS', channel: 'CS9' } }
-]
-
-// Programs per service — 3 consecutive slots: now-1h, now, now+1h (each 1h long)
-const MOCK_PROGRAM_TITLES: Record<number, [string, string, string]> = {
-  1024: ['NHKニュース おはよう日本', '連続テレビ小説　あの頃の空', 'NHKニュース　正午'],
-  1025: ['Eテレ　にほんごであそぼ', 'バリバラ', '趣味の園芸'],
-  1026: ['ZIP!', '午前のニュース', 'ヒルナンデス！'],
-  1027: ['グッとラック！', 'ひるおび', 'Nスタ'],
-  1028: ['めざまし8', 'バイキングMORE', 'Live News イット！'],
-  1029: ['羽鳥慎一モーニングショー', 'グッドモーニング', 'スーパーJチャンネル'],
-  1030: ['モーサテ', 'ワールドビジネスサテライト', 'Newsモーニングサテライト'],
-  1031: ['MX NEWS ZERO', 'ゴールデンアワー', 'アニメ　機動戦士ガンダム'],
-  400101: ['BS1スペシャル', 'ドキュメンタリー　世界のリアル', 'NHKBS　映画劇場'],
-  400141: ['BS日テレ　ドラマ', '地球・ふしぎ大自然', '遠くへ行きたい'],
-  400151: ['BS朝日　歴史番組', 'テレメンタリー', 'BS朝日　洋画'],
-  400161: ['BS-TBS　音楽番組', '噂の東京マガジン', 'アニマックス特別枠'],
-  400171: ['BSフジ　プレミアム', 'プライムニュース', 'BSフジ　映画'],
-  400211: ['BS11　アニメ', 'BS11　ニュース', '偉大な映画遺産'],
-  6040: ['CNN NEWSROOM', 'WORLD SPORT', 'CNN INTERNATIONAL'],
-  6020: ['アニメ　鬼滅の刃', 'アニマックス映画劇場', 'アニメ　進撃の巨人'],
-  6030: ['トムとジェリー', 'カートゥーン特集', 'スターウォーズ アニメ'],
-  6090: ['プロ野球ダイジェスト', 'サッカー　Jリーグ', 'スポーツニュース']
-}
-
-function buildMockPrograms(serviceId: number): MirakcProgram[] {
-  const now = Date.now()
-  const oneHour = 60 * 60 * 1000
-  const titles = MOCK_PROGRAM_TITLES[serviceId] ?? ['番組A', '番組B', '番組C']
-  return [
-    { id: serviceId * 100 + 1, serviceId, startAt: now - oneHour, duration: oneHour, name: titles[0] },
-    { id: serviceId * 100 + 2, serviceId, startAt: now, duration: oneHour, name: titles[1] },
-    { id: serviceId * 100 + 3, serviceId, startAt: now + oneHour, duration: oneHour, name: titles[2] }
-  ]
+export function assertValidChannelId(channelId: string): string {
+  if (!VALID_CHANNEL_ID_RE.test(channelId)) {
+    throw new MirakcError(400, 'invalid channelId')
+  }
+  return channelId
 }
 
 // ---------------------------------------------------------------------------
 // Live fetch helpers
 // ---------------------------------------------------------------------------
 
-async function fetchWithTimeout(url: string, timeoutMs = 1000): Promise<Response> {
+async function fetchWithTimeout(url: string, timeoutMs = 5_000): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
@@ -88,120 +39,66 @@ async function fetchWithTimeout(url: string, timeoutMs = 1000): Promise<Response
 }
 
 // ---------------------------------------------------------------------------
-// Synthetic MPEG-TS source (MIRAKC_MOCK_STREAM=1 only)
-// ---------------------------------------------------------------------------
-
-/**
- * Spawn a local FFmpeg process that produces a synthetic 1280x720 MPEG-TS stream
- * via the lavfi testsrc2 + sine filters. This is intentionally unconditionally
- * software-encoded (libx264 ultrafast) since it is only used in test envs.
- */
-async function openMockStream(
-  channelId: string
-): Promise<{ stream: ReadableStream<Uint8Array>; cancel: () => Promise<void> }> {
-  const args = [
-    '-re', // read at native (live) rate
-    '-f',
-    'lavfi',
-    '-i',
-    'testsrc2=size=1280x720:rate=30,format=yuv420p',
-    '-f',
-    'lavfi',
-    '-i',
-    'sine=frequency=1000:sample_rate=48000',
-    '-c:v',
-    'libx264',
-    '-preset',
-    'ultrafast',
-    '-tune',
-    'zerolatency',
-    '-b:v',
-    '2M',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '128k',
-    '-f',
-    'mpegts',
-    '-'
-  ]
-
-  const proc = Bun.spawn(['ffmpeg', ...args], {
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe'
-  })
-
-  logger.info({ module: 'mirakc-client', mock: true, channelId }, 'synthetic TS source')
-
-  // Drain stderr at debug level so FFmpeg startup errors are visible.
-  ;(async () => {
-    const childLogger = logger.child({ module: 'mirakc-client', mock: true, channelId })
-    const reader = (proc.stderr as ReadableStream<Uint8Array>).getReader()
-    const decoder = new TextDecoder()
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      childLogger.debug(decoder.decode(value, { stream: true }))
-    }
-  })()
-
-  const stream = proc.stdout as ReadableStream<Uint8Array>
-
-  const cancel = async (): Promise<void> => {
-    proc.kill()
-    await proc.exited
-  }
-
-  return { stream, cancel }
-}
-
-// ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
 export const mirakcClient = {
+  getLiveStreamUrl(channelId: string): string {
+    const safeId = assertValidChannelId(channelId)
+    return `${env.MIRAKC_URL}/api/services/${encodeURIComponent(safeId)}/stream?decode=1`
+  },
+
   async listServices(): Promise<MirakcService[]> {
     try {
-      const res = await fetchWithTimeout(`${env.MIRAKC_URL}/api/services`)
-      if (!res.ok) throw new MirakcError(res.status, `services ${res.status}`)
+      const res = await fetchWithTimeout(`${env.MIRAKC_URL}/api/services`, 5_000)
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new MirakcError(res.status, `services ${res.status}`)
+      }
       const data = await res.json()
       if (!Array.isArray(data)) throw new MirakcError(200, 'unexpected shape')
       return data as MirakcService[]
     } catch (err) {
-      logger.warn({ module: 'mirakc-client', fallback: true, err }, 'mirakc unreachable, using mock')
-      return MOCK_SERVICES
+      if (env.MIRAKC_MOCK_STREAM) {
+        logger.warn({ module: 'mirakc-client', fallback: true, err }, 'mirakc unreachable, using mock services')
+        return MOCK_SERVICES
+      }
+      logger.error({ module: 'mirakc-client', err }, 'listServices failed')
+      throw err
     }
   },
 
-  /**
-   * Fetch programs for a single service using the 40-bit Mirakurun service id
-   * (i.e. `MirakcService.id`, not the short `serviceId`).
-   * `/api/programs?serviceId=X` is broken in mirakc — it ignores the filter and
-   * returns all programs. The per-service endpoint is the only reliable one.
-   */
   async listPrograms(id: number): Promise<MirakcProgram[]> {
+    const safeId = assertValidChannelId(String(id))
     try {
-      const res = await fetchWithTimeout(`${env.MIRAKC_URL}/api/services/${id}/programs`)
-      if (!res.ok) throw new MirakcError(res.status, `programs ${res.status}`)
+      const res = await fetchWithTimeout(
+        `${env.MIRAKC_URL}/api/services/${encodeURIComponent(safeId)}/programs`,
+        10_000
+      )
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new MirakcError(res.status, `programs ${res.status}`)
+      }
       const data = await res.json()
       if (!Array.isArray(data)) throw new MirakcError(200, 'unexpected shape')
       return data as MirakcProgram[]
     } catch (err) {
-      logger.warn({ module: 'mirakc-client', fallback: true, id, err }, 'mirakc programs unreachable, using mock')
-      return buildMockPrograms(id)
+      if (env.MIRAKC_MOCK_STREAM) {
+        logger.warn({ module: 'mirakc-client', fallback: true, id, err }, 'mirakc programs unreachable, using mock')
+        return buildMockPrograms(id)
+      }
+      logger.error({ module: 'mirakc-client', id, err }, 'listPrograms failed')
+      throw err
     }
   },
 
-  /**
-   * Fetch ALL programs from mirakc in one call and group by Mirakurun service id.
-   * Used by the channel list route to avoid N+1 per-service calls.
-   * Mirakurun id = networkId * 100000 + serviceId (decimal, not bit-shift).
-   */
   async listAllProgramsByServiceId(): Promise<Map<number, MirakcProgram[]>> {
     try {
       const res = await fetchWithTimeout(`${env.MIRAKC_URL}/api/programs`, 30_000)
-      if (!res.ok) throw new MirakcError(res.status, `programs ${res.status}`)
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new MirakcError(res.status, `programs ${res.status}`)
+      }
       const data = await res.json()
       if (!Array.isArray(data)) throw new MirakcError(200, 'unexpected shape')
       const programs = data as MirakcProgram[]
@@ -224,133 +121,273 @@ export const mirakcClient = {
   },
 
   async listProgramsInRange(params: { channelId: string; startAt: Date; endAt: Date }): Promise<MirakcProgram[]> {
+    const safeId = assertValidChannelId(params.channelId)
     const startMs = params.startAt.getTime()
     const endMs = params.endAt.getTime()
 
     let all: MirakcProgram[]
     try {
-      const res = await fetchWithTimeout(`${env.MIRAKC_URL}/api/services/${params.channelId}/programs`, 30_000)
-      if (!res.ok) throw new MirakcError(res.status, `programs ${res.status}`)
+      const res = await fetchWithTimeout(
+        `${env.MIRAKC_URL}/api/services/${encodeURIComponent(safeId)}/programs`,
+        30_000
+      )
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new MirakcError(res.status, `programs ${res.status}`)
+      }
       const data = await res.json()
       if (!Array.isArray(data)) throw new MirakcError(200, 'unexpected shape')
       all = data as MirakcProgram[]
     } catch (err) {
-      logger.warn(
-        { module: 'mirakc-client', fallback: true, channelId: params.channelId, err },
-        'mirakc programs unreachable, using mock'
-      )
-      all = buildMockPrograms(Number(params.channelId))
+      if (env.MIRAKC_MOCK_STREAM) {
+        logger.warn(
+          { module: 'mirakc-client', fallback: true, channelId: safeId, err },
+          'mirakc programs unreachable, using mock'
+        )
+        all = buildMockPrograms(Number(safeId))
+      } else {
+        logger.error({ module: 'mirakc-client', channelId: safeId, err }, 'listProgramsInRange failed')
+        throw err
+      }
     }
 
-    // Keep programs whose time range overlaps [startMs, endMs)
     const filtered = all.filter((p) => {
       const programEnd = p.startAt + p.duration
       return p.startAt < endMs && programEnd > startMs
     })
 
-    // Return sorted by startAt ascending
     filtered.sort((a, b) => a.startAt - b.startAt)
     return filtered
   },
 
   /**
-   * Open a live MPEG-TS stream for a service from Mirakc.
-   *
-   * The returned ReadableStream must be consumed by the transcoder's stdin pump.
-   * Call `cancel()` to abort both the stream reader and the underlying fetch.
-   *
-   * A 30-second connect timeout is applied automatically; the caller may
-   * supply an additional AbortSignal (e.g. session-level abort) which will be
-   * combined via AbortSignal.any().
-   *
-   * When MIRAKC_MOCK_STREAM=1 the real Mirakc endpoint is bypassed entirely and
-   * a locally-spawned FFmpeg testsrc2 process is returned instead.
+   * Open a live MPEG-TS stream for a service from mirakc (or synthetic FFmpeg when MIRAKC_MOCK_STREAM=true).
+   * Used for raw TS recording (with X-Mirakurun-Priority: 10) and mock live streams.
    */
   async openLiveStream(
     channelId: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { priority?: number }
   ): Promise<{ stream: ReadableStream<Uint8Array>; cancel: () => Promise<void> }> {
+    const safeId = assertValidChannelId(channelId)
     if (env.MIRAKC_MOCK_STREAM) {
-      return openMockStream(channelId)
+      return openMockStream(safeId)
     }
 
-    // A live MPEG-TS stream is expected to run indefinitely, so we must NOT
-    // apply a total-duration AbortSignal to the fetch — doing so would kill
-    // the stream at the timeout mark. Only the caller-supplied abort signal
-    // (session teardown) should cancel the fetch. A connect-only timeout is
-    // enforced separately below via a watchdog that is cleared once headers
-    // arrive.
-    const connectController = new AbortController()
-    const connectTimer = setTimeout(() => connectController.abort(new Error('connect_timeout')), 30_000)
-    const combinedSignal = signal ? AbortSignal.any([connectController.signal, signal]) : connectController.signal
+    const streamController = new AbortController()
+    const connectTimer = setTimeout(() => streamController.abort(new Error('connect_timeout')), 30_000)
 
-    const url = `${env.MIRAKC_URL}/api/services/${channelId}/stream?decode=1`
+    const onCallerAbort = () => streamController.abort(signal?.reason ?? new Error('aborted'))
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(connectTimer)
+        throw signal.reason ?? new Error('aborted')
+      }
+      signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+
+    const url = this.getLiveStreamUrl(safeId)
+    const headers: Record<string, string> = {
+      'User-Agent': 'KotoTV'
+    }
+    if (options?.priority !== undefined) {
+      headers['X-Mirakurun-Priority'] = String(options.priority)
+    }
+
     let res: Response
     try {
-      res = await fetch(url, { signal: combinedSignal })
+      res = await fetch(url, { signal: streamController.signal, headers })
+    } catch (err) {
+      if (signal) signal.removeEventListener('abort', onCallerAbort)
+      throw err
     } finally {
-      // Headers arrived (or fetch threw); clear the watchdog so it does not
-      // tear down the live body stream later.
       clearTimeout(connectTimer)
     }
 
     if (!res.ok) {
-      throw new MirakcError(res.status, `openLiveStream ${res.status} for channel ${channelId}`)
+      await res.body?.cancel().catch(() => {})
+      if (signal) signal.removeEventListener('abort', onCallerAbort)
+      throw new MirakcError(res.status, `openLiveStream ${res.status} for channel ${safeId}`)
     }
 
     if (!res.body) {
-      throw new MirakcError(200, `openLiveStream: empty body for channel ${channelId}`)
+      if (signal) signal.removeEventListener('abort', onCallerAbort)
+      throw new MirakcError(200, `openLiveStream: empty body for channel ${safeId}`)
     }
 
     const reader = res.body.getReader()
+    let cancelled = false
+
+    const cancel = async (): Promise<void> => {
+      if (cancelled) return
+      cancelled = true
+      if (signal) signal.removeEventListener('abort', onCallerAbort)
+      streamController.abort()
+      await reader.cancel().catch(() => {})
+    }
 
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
-        const { value, done } = await reader.read()
-        if (done) {
-          controller.close()
-        } else {
-          controller.enqueue(value)
+        try {
+          const { value, done } = await reader.read()
+          if (done) {
+            if (signal) signal.removeEventListener('abort', onCallerAbort)
+            controller.close()
+          } else {
+            controller.enqueue(value)
+          }
+        } catch (err) {
+          if (signal) signal.removeEventListener('abort', onCallerAbort)
+          if (cancelled) {
+            controller.close()
+          } else {
+            controller.error(err)
+          }
         }
       },
       cancel() {
-        reader.cancel()
+        void cancel()
       }
     })
-
-    const cancel = async (): Promise<void> => {
-      await reader.cancel()
-    }
 
     return { stream, cancel }
   },
 
   getLogoUrl(serviceId: number): string {
-    return `${env.MIRAKC_URL}/api/services/${serviceId}/logo`
+    const safeId = assertValidChannelId(String(serviceId))
+    return `${env.MIRAKC_URL}/api/services/${encodeURIComponent(safeId)}/logo`
   },
 
-  async getAvailableTunerCount(): Promise<number> {
-    if (_cachedTunerTotal !== null && Date.now() - _cachedTunerTotal.at < 60_000) {
-      return _cachedTunerTotal.value
+  /**
+   * Physical tuner inventory from mirakc `/api/tuners`, in mirakc's own (first-fit) order.
+   * Zero-type-mask tuners are excluded so they never count as usable capacity.
+   * Returns `null` when mirakc is unreachable and no usable cache exists — callers must then skip
+   * conflict pruning rather than guess a tuner count.
+   */
+  async getTunerInventory(): Promise<TunerInventory | null> {
+    if (inventoryOverride) return inventoryOverride.value
+    const now = Date.now()
+    if (inventoryCache && now - inventoryCache.at < INVENTORY_FRESH_MS) {
+      return { tuners: inventoryCache.tuners, stale: false }
     }
-
     try {
-      const res = await fetchWithTimeout(`${env.MIRAKC_URL}/api/status`, 5_000)
-      if (!res.ok) throw new MirakcError(res.status, `status ${res.status}`)
-      const data = (await res.json()) as {
-        tuners?: Array<{ isAvailable?: boolean }>
+      const res = await fetchWithTimeout(`${env.MIRAKC_URL}/api/tuners`, 5_000)
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new MirakcError(res.status, `tuners ${res.status}`)
       }
-      const tuners = data.tuners ?? []
-      const available = tuners.filter((t) => t.isAvailable === true).length
-      const value = available > 0 ? available : 2
-      _cachedTunerTotal = { value, at: Date.now() }
-      return value
-    } catch {
-      logger.warn({ module: 'mirakc-client' }, 'cannot fetch tuner status, using cached or default')
-      if (_cachedTunerTotal !== null) return _cachedTunerTotal.value
-      return 2
+      const data: unknown = await res.json()
+      if (!Array.isArray(data)) throw new MirakcError(200, 'unexpected tuners shape')
+      const tuners = parseTuners(data)
+      inventoryCache = { tuners, at: Date.now() }
+      return { tuners, stale: false }
+    } catch (err) {
+      if (inventoryCache && now - inventoryCache.at < INVENTORY_STALE_MS) {
+        logger.warn({ module: 'mirakc-client', err }, 'tuner inventory unreachable, using stale cache')
+        return { tuners: inventoryCache.tuners, stale: true }
+      }
+      if (env.MIRAKC_MOCK_STREAM) {
+        return {
+          tuners: MOCK_TUNERS.map((t) => ({ ...t, types: [...t.types], isAvailable: true, isFree: true })),
+          stale: false
+        }
+      }
+      logger.warn({ module: 'mirakc-client', err }, 'tuner inventory unavailable')
+      return null
     }
+  },
+
+  /**
+   * Map of service id (`String(svc.id)`, same as `RecordingSchedule.channelId`) to its broadcast
+   * type and mux key (`${type}:${channel}`). Services without channel metadata are omitted; callers
+   * fall back to `UNKNOWN` + `ch:<channelId>`. Returns an empty map when mirakc is unreachable.
+   */
+  async getChannelMuxMap(): Promise<Map<string, ServiceChannelMeta>> {
+    if (channelMapOverride) return channelMapOverride
+    const now = Date.now()
+    if (channelMapCache && now - channelMapCache.at < CHANNEL_MAP_FRESH_MS) return channelMapCache.map
+    try {
+      const services = await this.listServices()
+      const map = new Map<string, ServiceChannelMeta>()
+      for (const svc of services) {
+        const type = svc.channel?.type
+        const channel = svc.channel?.channel
+        if (!type || !VALID_TUNER_TYPES.has(type) || typeof channel !== 'string' || channel.length === 0) continue
+        map.set(String(svc.id), { type, muxKey: `${type}:${channel}` })
+      }
+      channelMapCache = { map, at: Date.now() }
+      return map
+    } catch (err) {
+      if (channelMapCache && now - channelMapCache.at < CHANNEL_MAP_STALE_MS) return channelMapCache.map
+      logger.warn({ module: 'mirakc-client', err }, 'channel mux map unavailable')
+      return new Map()
+    }
+  },
+
+  /** Alias kept for the design-doc name. */
+  getServiceChannelMap(): Promise<Map<string, ServiceChannelMeta>> {
+    return this.getChannelMuxMap()
   }
 }
 
-let _cachedTunerTotal: { value: number; at: number } | null = null
+// ---------------------------------------------------------------------------
+// Tuner inventory / channel map caches
+// ---------------------------------------------------------------------------
+
+export type MirakcTunerInfo = {
+  name: string
+  types: ChannelType[]
+  isAvailable: boolean
+  isFree: boolean
+}
+
+export type TunerInventory = { tuners: MirakcTunerInfo[]; stale: boolean }
+
+export type ServiceChannelMeta = { type: ChannelType; muxKey: string }
+
+const VALID_TUNER_TYPES: ReadonlySet<string> = new Set<ChannelType>(['GR', 'BS', 'CS', 'SKY'])
+const INVENTORY_FRESH_MS = 60_000
+const INVENTORY_STALE_MS = 10 * 60_000
+const CHANNEL_MAP_FRESH_MS = 5 * 60_000
+const CHANNEL_MAP_STALE_MS = 30 * 60_000
+
+let inventoryCache: { tuners: MirakcTunerInfo[]; at: number } | null = null
+let channelMapCache: { map: Map<string, ServiceChannelMeta>; at: number } | null = null
+let inventoryOverride: { value: TunerInventory | null } | null = null
+let channelMapOverride: Map<string, ServiceChannelMeta> | null = null
+
+function parseTuners(data: unknown[]): MirakcTunerInfo[] {
+  const tuners: MirakcTunerInfo[] = []
+  for (const raw of data) {
+    if (!raw || typeof raw !== 'object') continue
+    const t = raw as { name?: unknown; types?: unknown; isAvailable?: unknown; isFree?: unknown }
+    if (t.isAvailable === false) continue
+    const types = Array.isArray(t.types)
+      ? t.types.filter((x): x is ChannelType => typeof x === 'string' && VALID_TUNER_TYPES.has(x))
+      : []
+    if (types.length === 0) continue
+    tuners.push({
+      name: typeof t.name === 'string' ? t.name : `tuner-${tuners.length}`,
+      types: [...new Set(types)],
+      isAvailable: true,
+      isFree: t.isFree !== false
+    })
+  }
+  return tuners
+}
+
+/** Test hook: pin the inventory (`null` = mirakc unreachable). Pass `undefined` to clear. */
+export function _setTunerInventoryForTests(value: TunerInventory | null | undefined): void {
+  inventoryOverride = value === undefined ? null : { value }
+}
+
+/** Test hook: pin the channel mux map. Pass `null` to clear. */
+export function _setChannelMuxMapForTests(map: Map<string, ServiceChannelMeta> | null): void {
+  channelMapOverride = map
+}
+
+/** Test hook: drop cached inventory / channel map. */
+export function _resetMirakcCachesForTests(): void {
+  inventoryCache = null
+  channelMapCache = null
+}

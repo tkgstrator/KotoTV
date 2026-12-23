@@ -9,9 +9,9 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
+import { Route as UsersRouteImport } from './routes/users'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as RecordingsRouteImport } from './routes/recordings'
-import { Route as EpgRouteImport } from './routes/epg'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as RecordingsIndexRouteImport } from './routes/recordings.index'
 import { Route as RecordingsRulesRouteImport } from './routes/recordings.rules'
@@ -20,11 +20,15 @@ import { Route as RecordingsPendingRouteImport } from './routes/recordings.pendi
 import { Route as RecordingsEncodingRouteImport } from './routes/recordings.encoding'
 import { Route as RecordingsCompletedRouteImport } from './routes/recordings.completed'
 import { Route as RecordingsIdRouteImport } from './routes/recordings/$id'
-import { Route as LiveChannelIdRouteImport } from './routes/live/$channelId'
 import { Route as RecordingsRulesIndexRouteImport } from './routes/recordings.rules.index'
 import { Route as RecordingsRulesNewRouteImport } from './routes/recordings.rules.new'
 import { Route as RecordingsRulesIdRouteImport } from './routes/recordings.rules.$id'
 
+const UsersRoute = UsersRouteImport.update({
+  id: '/users',
+  path: '/users',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SettingsRoute = SettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
@@ -33,11 +37,6 @@ const SettingsRoute = SettingsRouteImport.update({
 const RecordingsRoute = RecordingsRouteImport.update({
   id: '/recordings',
   path: '/recordings',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const EpgRoute = EpgRouteImport.update({
-  id: '/epg',
-  path: '/epg',
   getParentRoute: () => rootRouteImport,
 } as any)
 const IndexRoute = IndexRouteImport.update({
@@ -80,11 +79,6 @@ const RecordingsIdRoute = RecordingsIdRouteImport.update({
   path: '/$id',
   getParentRoute: () => RecordingsRoute,
 } as any)
-const LiveChannelIdRoute = LiveChannelIdRouteImport.update({
-  id: '/live/$channelId',
-  path: '/live/$channelId',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const RecordingsRulesIndexRoute = RecordingsRulesIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -103,10 +97,9 @@ const RecordingsRulesIdRoute = RecordingsRulesIdRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
-  '/epg': typeof EpgRoute
   '/recordings': typeof RecordingsRouteWithChildren
   '/settings': typeof SettingsRoute
-  '/live/$channelId': typeof LiveChannelIdRoute
+  '/users': typeof UsersRoute
   '/recordings/$id': typeof RecordingsIdRoute
   '/recordings/completed': typeof RecordingsCompletedRoute
   '/recordings/encoding': typeof RecordingsEncodingRoute
@@ -120,9 +113,8 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
-  '/epg': typeof EpgRoute
   '/settings': typeof SettingsRoute
-  '/live/$channelId': typeof LiveChannelIdRoute
+  '/users': typeof UsersRoute
   '/recordings/$id': typeof RecordingsIdRoute
   '/recordings/completed': typeof RecordingsCompletedRoute
   '/recordings/encoding': typeof RecordingsEncodingRoute
@@ -136,10 +128,9 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
-  '/epg': typeof EpgRoute
   '/recordings': typeof RecordingsRouteWithChildren
   '/settings': typeof SettingsRoute
-  '/live/$channelId': typeof LiveChannelIdRoute
+  '/users': typeof UsersRoute
   '/recordings/$id': typeof RecordingsIdRoute
   '/recordings/completed': typeof RecordingsCompletedRoute
   '/recordings/encoding': typeof RecordingsEncodingRoute
@@ -155,10 +146,9 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
-    | '/epg'
     | '/recordings'
     | '/settings'
-    | '/live/$channelId'
+    | '/users'
     | '/recordings/$id'
     | '/recordings/completed'
     | '/recordings/encoding'
@@ -172,9 +162,8 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
-    | '/epg'
     | '/settings'
-    | '/live/$channelId'
+    | '/users'
     | '/recordings/$id'
     | '/recordings/completed'
     | '/recordings/encoding'
@@ -187,10 +176,9 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/'
-    | '/epg'
     | '/recordings'
     | '/settings'
-    | '/live/$channelId'
+    | '/users'
     | '/recordings/$id'
     | '/recordings/completed'
     | '/recordings/encoding'
@@ -205,14 +193,20 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
-  EpgRoute: typeof EpgRoute
   RecordingsRoute: typeof RecordingsRouteWithChildren
   SettingsRoute: typeof SettingsRoute
-  LiveChannelIdRoute: typeof LiveChannelIdRoute
+  UsersRoute: typeof UsersRoute
 }
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
+    '/users': {
+      id: '/users'
+      path: '/users'
+      fullPath: '/users'
+      preLoaderRoute: typeof UsersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/settings': {
       id: '/settings'
       path: '/settings'
@@ -225,13 +219,6 @@ declare module '@tanstack/react-router' {
       path: '/recordings'
       fullPath: '/recordings'
       preLoaderRoute: typeof RecordingsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/epg': {
-      id: '/epg'
-      path: '/epg'
-      fullPath: '/epg'
-      preLoaderRoute: typeof EpgRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/': {
@@ -289,13 +276,6 @@ declare module '@tanstack/react-router' {
       fullPath: '/recordings/$id'
       preLoaderRoute: typeof RecordingsIdRouteImport
       parentRoute: typeof RecordingsRoute
-    }
-    '/live/$channelId': {
-      id: '/live/$channelId'
-      path: '/live/$channelId'
-      fullPath: '/live/$channelId'
-      preLoaderRoute: typeof LiveChannelIdRouteImport
-      parentRoute: typeof rootRouteImport
     }
     '/recordings/rules/': {
       id: '/recordings/rules/'
@@ -363,10 +343,9 @@ const RecordingsRouteWithChildren = RecordingsRoute._addFileChildren(
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
-  EpgRoute: EpgRoute,
   RecordingsRoute: RecordingsRouteWithChildren,
   SettingsRoute: SettingsRoute,
-  LiveChannelIdRoute: LiveChannelIdRoute,
+  UsersRoute: UsersRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

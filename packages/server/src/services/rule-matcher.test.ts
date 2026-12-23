@@ -1,6 +1,11 @@
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test'
-import { prisma } from '../lib/prisma'
-import { matches, runRuleMatcher } from './rule-matcher'
+import { prisma } from '@server/lib/prisma'
+import {
+  compileSafeRuleRegex,
+  matches,
+  runRuleMatcher,
+  selectNonConflictingSchedules
+} from '@server/services/rule-matcher'
 
 // ---------------------------------------------------------------------------
 // Types mirroring the internal types in rule-matcher.ts
@@ -263,6 +268,72 @@ describe('matches(): non-matching fields do not affect result', () => {
     const r1 = { ...BASE_RULE, avoidDuplicates: true }
     const r2 = { ...BASE_RULE, avoidDuplicates: false }
     expect(matches(BASE_PROGRAM, r1)).toBe(matches(BASE_PROGRAM, r2))
+  })
+})
+
+describe('matches(): excludeReruns, newOnly, minDurationMinutes, ARIB genre expansion, safe regex', () => {
+  test('excludeReruns skips rerun titles but keeps normal titles with 再', () => {
+    const rule = { ...BASE_RULE, excludeReruns: true }
+    expect(matches({ ...BASE_PROGRAM, title: '[再] NHKニュース7' }, rule)).toBe(false)
+    expect(matches({ ...BASE_PROGRAM, title: 'NHKニュース7 🈞' }, rule)).toBe(false)
+    expect(matches({ ...BASE_PROGRAM, title: '運命の再会' }, rule)).toBe(true)
+  })
+
+  test('newOnly requires [新]/🈟/新番組 marker', () => {
+    const rule = { ...BASE_RULE, newOnly: true }
+    expect(matches(BASE_PROGRAM, rule)).toBe(false)
+    expect(matches({ ...BASE_PROGRAM, title: '[新] 新ドラマ' }, rule)).toBe(true)
+    expect(matches({ ...BASE_PROGRAM, title: '🈟 新ドラマ' }, rule)).toBe(true)
+  })
+
+  test('minDurationMinutes filters short programs', () => {
+    const rule = { ...BASE_RULE, minDurationMinutes: 45 }
+    expect(matches(BASE_PROGRAM, rule)).toBe(false) // 30 minutes
+    const longProg = { ...BASE_PROGRAM, endAt: new Date(BASE_PROGRAM.startAt.getTime() + 60 * 60_000) }
+    expect(matches(longProg, rule)).toBe(true)
+  })
+
+  test('genres filter expands numeric ARIB lv1 code and major label to match sub-genre', () => {
+    const animeProg = { ...BASE_PROGRAM, genres: ['国内アニメ'] }
+    expect(matches(animeProg, { ...BASE_RULE, genres: ['7'] })).toBe(true)
+    expect(matches(animeProg, { ...BASE_RULE, genres: ['アニメ/特撮'] })).toBe(true)
+    expect(matches(animeProg, { ...BASE_RULE, genres: ['国内アニメ'] })).toBe(true)
+    expect(matches(animeProg, { ...BASE_RULE, genres: ['ドラマ'] })).toBe(false)
+  })
+
+  test('compileSafeRuleRegex rejects catastrophic backtracking ReDoS patterns', () => {
+    expect(compileSafeRuleRegex('(a+)+$')).toBeNull()
+    expect(compileSafeRuleRegex('(a|aa)+')).toBeNull()
+    expect(compileSafeRuleRegex('NHK.+7')).not.toBeNull()
+  })
+
+  test('selectNonConflictingSchedules uses sweep-line greedy priority and respects isManual', () => {
+    const t0 = new Date('2026-05-01T10:00:00Z')
+    const t1 = new Date('2026-05-01T11:00:00Z')
+    const t2 = new Date('2026-05-01T12:00:00Z')
+
+    // With 2 tuners, 3 equal-priority overlapping schedules must fail exactly 1 (not 0 or all 3)
+    const failedEqual = selectNonConflictingSchedules(
+      [
+        { id: 'a', startAt: t0, endAt: t1, priority: 10, isManual: false },
+        { id: 'b', startAt: t0, endAt: t1, priority: 10, isManual: false },
+        { id: 'c', startAt: t0, endAt: t1, priority: 10, isManual: false }
+      ],
+      2
+    )
+    expect(failedEqual).toEqual(['c'])
+
+    // Manual schedule outranks high-priority rule; non-overlapping schedules reuse the same tuner
+    const failedMixed = selectNonConflictingSchedules(
+      [
+        { id: 'rule-hi', startAt: t0, endAt: t2, priority: 100, isManual: false },
+        { id: 'manual', startAt: t0, endAt: t1, priority: 0, isManual: true },
+        { id: 'rule-next', startAt: t1, endAt: t2, priority: 50, isManual: false },
+        { id: 'rule-lo', startAt: t0, endAt: t1, priority: 1, isManual: false }
+      ],
+      2
+    )
+    expect(failedMixed).toEqual(['rule-lo'])
   })
 })
 

@@ -262,3 +262,6 @@ bun.d.ts
 
 # Local Codex configuration, credentials, and session state.
 /.codex/
+
+# Local mirakc build context (tkgstrator/mirakc)
+mirakc/

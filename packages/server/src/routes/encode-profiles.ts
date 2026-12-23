@@ -1,8 +1,7 @@
 import { zValidator } from '@hono/zod-validator'
-import { Hono } from 'hono'
-import { HTTPException } from 'hono/http-exception'
-import { z } from 'zod'
-import { prisma } from '../lib/prisma'
+import { type AuthVariables, requireAdminIfEnforced } from '@server/lib/auth-middleware'
+import { toFfmpegHwAccel } from '@server/lib/ffmpeg-video'
+import { prisma } from '@server/lib/prisma'
 import {
   type BenchmarkHistoryResponse,
   type BenchmarkLog,
@@ -12,9 +11,16 @@ import {
   CreateEncodeProfileSchema,
   type EncodeProfile,
   EncodeProfileSchema,
+  type HwAccelType,
+  isSupportedEncoderCombo,
+  UNSUPPORTED_ENCODER_COMBO_MESSAGE,
   UpdateEncodeProfileSchema
-} from '../schemas/EncodeProfile.dto'
-import { benchmarkProfile, isBenchmarkBusy } from '../services/encode-benchmark'
+} from '@server/schemas/encode-profile.dto'
+import type { RuleEncodeCodec } from '@server/schemas/recording-rule.dto'
+import { benchmarkProfile, isBenchmarkBusy } from '@server/services/encode-benchmark'
+import { Hono } from 'hono'
+import { HTTPException } from 'hono/http-exception'
+import { z } from 'zod'
 
 const IdParamSchema = z.object({ id: z.string().uuid() })
 
@@ -32,6 +38,7 @@ function serialize(row: {
   isDefault: boolean
   keepOriginalResolution: boolean
   resolution: string
+  deleteOriginal: boolean
   createdAt: Date
   updatedAt: Date
 }): EncodeProfile {
@@ -49,26 +56,12 @@ function serialize(row: {
     isDefault: row.isDefault,
     keepOriginalResolution: row.keepOriginalResolution,
     resolution: row.resolution,
+    deleteOriginal: row.deleteOriginal,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString()
   })
 }
 
-// When the caller sets isDefault=true, clear the flag on every other row so
-// "default" is always a single profile.
-async function promoteAsDefault(id: string): Promise<void> {
-  await prisma.encodeProfile.updateMany({
-    where: { id: { not: id }, isDefault: true },
-    data: { isDefault: false }
-  })
-}
-
-/**
- * Seed a CPU-backed default profile on boot if the table is empty. Keeps the
- * settings UI and rule picker from ever landing on a zero-profile state where
- * the user couldn't attach encoding to anything without first making a
- * profile.
- */
 export async function ensureDefaultEncodeProfile(): Promise<void> {
   const count = await prisma.encodeProfile.count()
   if (count > 0) return
@@ -109,47 +102,71 @@ function serializeBenchmarkLog(row: {
   })
 }
 
-const encodeProfilesRoute = new Hono()
+/** Postgres CHECK violation (23514) of `encode_profiles_hw_accel_codec_chk`, surfaced via Prisma/pg. */
+const HW_ACCEL_CODEC_CHECK = 'encode_profiles_hw_accel_codec_chk'
+
+function isEncoderComboViolation(err: unknown): boolean {
+  for (let cur: unknown = err, depth = 0; cur && depth < 5; depth++) {
+    if (typeof cur !== 'object') break
+    const e = cur as { code?: unknown; message?: unknown; meta?: unknown; cause?: unknown }
+    if (typeof e.message === 'string' && e.message.includes(HW_ACCEL_CODEC_CHECK)) return true
+    if (e.code === '23514' && JSON.stringify(e.meta ?? {}).includes(HW_ACCEL_CODEC_CHECK)) return true
+    cur = e.cause ?? e.meta
+  }
+  return false
+}
+
+/** Defence in depth: the DB constraint is the final arbiter if the row-locked check is ever bypassed. */
+function mapEncoderComboViolation(err: unknown): never {
+  if (isEncoderComboViolation(err)) throw new HTTPException(400, { message: UNSUPPORTED_ENCODER_COMBO_MESSAGE })
+  throw err
+}
+
+const encodeProfilesRoute = new Hono<{ Variables: AuthVariables }>()
   .get('/', async (c) => {
     const rows = await prisma.encodeProfile.findMany({ orderBy: [{ isDefault: 'desc' }, { name: 'asc' }] })
     return c.json({ profiles: rows.map(serialize) })
   })
 
   .post('/', zValidator('json', CreateEncodeProfileSchema), async (c) => {
+    requireAdminIfEnforced(c)
     const body = c.req.valid('json')
-    const row = await prisma.encodeProfile.create({
-      data: {
-        name: body.name,
-        mode: body.mode,
-        codec: body.codec,
-        quality: body.quality,
-        timing: body.timing,
-        hwAccel: body.hwAccel,
-        rateControl: body.rateControl,
-        bitrateKbps: body.bitrateKbps,
-        qpValue: body.qpValue,
-        isDefault: body.isDefault,
-        keepOriginalResolution: body.keepOriginalResolution,
-        resolution: body.resolution
+    const row = await prisma.$transaction(async (tx) => {
+      if (body.isDefault) {
+        await tx.encodeProfile.updateMany({ where: { isDefault: true }, data: { isDefault: false } })
       }
+      return tx.encodeProfile.create({
+        data: {
+          name: body.name,
+          mode: body.mode,
+          codec: body.codec,
+          quality: body.quality,
+          timing: body.timing,
+          hwAccel: body.hwAccel,
+          rateControl: body.rateControl,
+          bitrateKbps: body.bitrateKbps,
+          qpValue: body.qpValue,
+          isDefault: body.isDefault,
+          keepOriginalResolution: body.keepOriginalResolution,
+          resolution: body.resolution,
+          deleteOriginal: body.deleteOriginal
+        }
+      })
     })
-    if (row.isDefault) await promoteAsDefault(row.id)
     return c.json(serialize(row), 201)
   })
 
-  // /benchmark and /benchmark/history must be declared BEFORE /:id — otherwise
-  // Hono would match the literal string 'benchmark' as the :id param and reject it.
+  // /benchmark and /benchmark/history must be declared BEFORE /:id
   .post('/benchmark', zValidator('json', BenchmarkRequestSchema), async (c) => {
+    requireAdminIfEnforced(c)
     const body = c.req.valid('json')
     if (isBenchmarkBusy()) {
       throw new HTTPException(409, { message: 'benchmark_busy' })
     }
-    // Map DB hwAccel ('cpu') to the FFmpeg hwAccel type ('none').
-    const ffmpegHwAccel = body.hwAccel === 'cpu' ? 'none' : body.hwAccel
     try {
       const result = await benchmarkProfile({
-        hwAccel: ffmpegHwAccel,
-        codec: body.codec as 'avc' | 'hevc',
+        hwAccel: toFfmpegHwAccel(body.hwAccel),
+        codec: body.codec,
         rateControl: body.rateControl,
         bitrateKbps: body.bitrateKbps,
         qpValue: body.qpValue,
@@ -167,6 +184,7 @@ const encodeProfilesRoute = new Hono()
   })
 
   .get('/benchmark/history', async (c) => {
+    requireAdminIfEnforced(c)
     const rows = await prisma.benchmarkLog.findMany({
       orderBy: { createdAt: 'desc' },
       take: 100,
@@ -175,7 +193,8 @@ const encodeProfilesRoute = new Hono()
     return c.json({ items: rows.map(serializeBenchmarkLog) } satisfies BenchmarkHistoryResponse)
   })
 
-  .delete('/benchmark/history', async (_c) => {
+  .delete('/benchmark/history', async (c) => {
+    requireAdminIfEnforced(c)
     await prisma.benchmarkLog.deleteMany()
     return new Response(null, { status: 204 })
   })
@@ -188,48 +207,74 @@ const encodeProfilesRoute = new Hono()
   })
 
   .patch('/:id', zValidator('param', IdParamSchema), zValidator('json', UpdateEncodeProfileSchema), async (c) => {
+    requireAdminIfEnforced(c)
     const { id } = c.req.valid('param')
     const body = c.req.valid('json')
 
-    const existing = await prisma.encodeProfile.findUnique({ where: { id } })
-    if (!existing) throw new HTTPException(404, { message: 'encode profile not found' })
-
-    const row = await prisma.encodeProfile.update({
-      where: { id },
-      data: {
-        ...(body.name !== undefined ? { name: body.name } : {}),
-        ...(body.mode !== undefined ? { mode: body.mode } : {}),
-        ...(body.codec !== undefined ? { codec: body.codec } : {}),
-        ...(body.quality !== undefined ? { quality: body.quality } : {}),
-        ...(body.timing !== undefined ? { timing: body.timing } : {}),
-        ...(body.hwAccel !== undefined ? { hwAccel: body.hwAccel } : {}),
-        ...(body.rateControl !== undefined ? { rateControl: body.rateControl } : {}),
-        ...(body.bitrateKbps !== undefined ? { bitrateKbps: body.bitrateKbps } : {}),
-        ...(body.qpValue !== undefined ? { qpValue: body.qpValue } : {}),
-        ...(body.isDefault !== undefined ? { isDefault: body.isDefault } : {}),
-        ...(body.keepOriginalResolution !== undefined ? { keepOriginalResolution: body.keepOriginalResolution } : {}),
-        ...(body.resolution !== undefined ? { resolution: body.resolution } : {})
-      }
-    })
-    if (row.isDefault) await promoteAsDefault(row.id)
+    const row = await prisma
+      .$transaction(async (tx) => {
+        // Row lock serialises concurrent partial PATCHes so the merged (hwAccel, codec) check below
+        // always sees the latest committed values (e.g. `{hwAccel:'amf'}` racing `{codec:'vp9'}`).
+        const [existing] = await tx.$queryRaw<Array<{ hwAccel: string; codec: string }>>`
+          SELECT hw_accel::text AS "hwAccel", codec::text AS "codec"
+          FROM encode_profiles WHERE id = ${id} FOR UPDATE`
+        if (!existing) throw new HTTPException(404, { message: 'encode profile not found' })
+        // Validate the merged result so a partial PATCH cannot produce an unsupported combination.
+        const nextHwAccel = body.hwAccel ?? (existing.hwAccel as HwAccelType)
+        const nextCodec = body.codec ?? (existing.codec as RuleEncodeCodec)
+        if (!isSupportedEncoderCombo(nextHwAccel, nextCodec)) {
+          throw new HTTPException(400, { message: UNSUPPORTED_ENCODER_COMBO_MESSAGE })
+        }
+        if (body.isDefault) {
+          await tx.encodeProfile.updateMany({ where: { id: { not: id }, isDefault: true }, data: { isDefault: false } })
+        }
+        return tx.encodeProfile.update({
+          where: { id },
+          data: {
+            ...(body.name !== undefined ? { name: body.name } : {}),
+            ...(body.mode !== undefined ? { mode: body.mode } : {}),
+            ...(body.codec !== undefined ? { codec: body.codec } : {}),
+            ...(body.quality !== undefined ? { quality: body.quality } : {}),
+            ...(body.timing !== undefined ? { timing: body.timing } : {}),
+            ...(body.hwAccel !== undefined ? { hwAccel: body.hwAccel } : {}),
+            ...(body.rateControl !== undefined ? { rateControl: body.rateControl } : {}),
+            ...(body.bitrateKbps !== undefined ? { bitrateKbps: body.bitrateKbps } : {}),
+            ...(body.qpValue !== undefined ? { qpValue: body.qpValue } : {}),
+            ...(body.isDefault !== undefined ? { isDefault: body.isDefault } : {}),
+            ...(body.keepOriginalResolution !== undefined
+              ? { keepOriginalResolution: body.keepOriginalResolution }
+              : {}),
+            ...(body.resolution !== undefined ? { resolution: body.resolution } : {}),
+            ...(body.deleteOriginal !== undefined ? { deleteOriginal: body.deleteOriginal } : {})
+          }
+        })
+      })
+      .catch(mapEncoderComboViolation)
     return c.json(serialize(row))
   })
 
   .delete('/:id', zValidator('param', IdParamSchema), async (c) => {
+    requireAdminIfEnforced(c)
     const { id } = c.req.valid('param')
-    const existing = await prisma.encodeProfile.findUnique({ where: { id } })
-    if (!existing) throw new HTTPException(404, { message: 'encode profile not found' })
-    if (existing.isDefault) {
+    const outcome = await prisma.$transaction(async (tx) => {
+      const existing = await tx.encodeProfile.findUnique({ where: { id } })
+      if (!existing) return 'not_found' as const
+      if (existing.isDefault) return 'is_default' as const
+      const total = await tx.encodeProfile.count()
+      if (total <= 1) return 'last_profile' as const
+      await tx.encodeProfile.delete({ where: { id } })
+      return 'deleted' as const
+    })
+
+    if (outcome === 'not_found') throw new HTTPException(404, { message: 'encode profile not found' })
+    if (outcome === 'is_default') {
       throw new HTTPException(400, {
         message: 'default profile cannot be deleted — mark another profile as default first'
       })
     }
-    const total = await prisma.encodeProfile.count()
-    if (total <= 1) {
+    if (outcome === 'last_profile') {
       throw new HTTPException(400, { message: 'at least one encode profile must remain' })
     }
-    // onDelete: SetNull on rule.encodeProfileId / schedule.encodeProfileId
-    await prisma.encodeProfile.delete({ where: { id } })
     return new Response(null, { status: 204 })
   })
 

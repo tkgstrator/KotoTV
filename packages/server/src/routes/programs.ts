@@ -1,20 +1,21 @@
 import { zValidator } from '@hono/zod-validator'
+import { extractProgramGenres } from '@server/lib/arib-genre'
+import { logger } from '@server/lib/logger'
+import { prisma } from '@server/lib/prisma'
+import type { MirakcProgram } from '@server/schemas/channel.dto'
+import { type Program, ProgramListQuerySchema, ProgramListResponseSchema } from '@server/schemas/program.dto'
+import { mirakcClient } from '@server/services/mirakc-client'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
-import { aribGenreToString } from '../lib/arib-genre'
-import { logger } from '../lib/logger'
-import { prisma } from '../lib/prisma'
-import type { MirakcProgram } from '../schemas/Channel.dto'
-import { type Program, ProgramListQuerySchema, ProgramListResponseSchema } from '../schemas/Program.dto'
-import { mirakcClient } from '../services/mirakc-client'
 
-const STALE_THRESHOLD_MS = 5 * 60 * 1000
+// EPG sync runs every 15 minutes; use 30m so healthy DB caches don't spuriously hit mirakc.
+const STALE_THRESHOLD_MS = 30 * 60 * 1000
+const MAX_RANGE_MS = 14 * 24 * 60 * 60 * 1000
+const MAX_PROGRAMS_RETURNED = 5000
 
 function toProgram(p: MirakcProgram, channelId: string, now: number): Program {
   const endMs = p.startAt + p.duration
-  const genres = (p.genres ?? []).map((g) => aribGenreToString(g.lv1, g.lv2))
-  // Deduplicate consecutive identical genre labels
-  const uniqueGenres = [...new Set(genres)]
+  const uniqueGenres = extractProgramGenres(p.genres)
 
   return {
     id: String(p.id),
@@ -45,14 +46,12 @@ async function fetchFromMirakc(params: {
     } catch (_err) {
       throw new HTTPException(502, { message: 'mirakc unavailable' })
     }
-    return mirakcPrograms.map((p) => toProgram(p, channelId, now))
+    return mirakcPrograms.slice(0, MAX_PROGRAMS_RETURNED).map((p) => toProgram(p, channelId, now))
   }
 
   let allByServiceId: Map<number, MirakcProgram[]>
   try {
     allByServiceId = await mirakcClient.listAllProgramsByServiceId()
-    // listAllProgramsByServiceId swallows errors and returns an empty map —
-    // treat an empty map as a mirakc failure to surface 502 instead of silent empty response
     if (allByServiceId.size === 0) {
       throw new Error('empty map')
     }
@@ -71,14 +70,13 @@ async function fetchFromMirakc(params: {
     }
   }
 
-  // Sort ascending by startAt, then channelId for deterministic order
   programs.sort((a, b) => {
     const tDiff = new Date(a.startAt).getTime() - new Date(b.startAt).getTime()
     if (tDiff !== 0) return tDiff
     return a.channelId < b.channelId ? -1 : a.channelId > b.channelId ? 1 : 0
   })
 
-  return programs
+  return programs.slice(0, MAX_PROGRAMS_RETURNED)
 }
 
 const programsRoute = new Hono().get('/', zValidator('query', ProgramListQuerySchema), async (c) => {
@@ -90,17 +88,21 @@ const programsRoute = new Hono().get('/', zValidator('query', ProgramListQuerySc
   if (endAt <= startAt) {
     throw new HTTPException(400, { message: 'endAt must be after startAt' })
   }
+  if (endAt.getTime() - startAt.getTime() > MAX_RANGE_MS) {
+    throw new HTTPException(400, { message: 'time range cannot exceed 14 days' })
+  }
 
   const now = Date.now()
+  const nowDate = new Date(now)
 
-  // Primary path: query DB
   const dbRows = await prisma.program.findMany({
     where: {
       ...(channelId !== undefined ? { channelId } : {}),
       startAt: { lt: endAt },
       endAt: { gt: startAt }
     },
-    orderBy: { startAt: 'asc' }
+    orderBy: { startAt: 'asc' },
+    take: MAX_PROGRAMS_RETURNED
   })
 
   if (dbRows.length > 0) {
@@ -112,24 +114,22 @@ const programsRoute = new Hono().get('/', zValidator('query', ProgramListQuerySc
       startAt: row.startAt.toISOString(),
       endAt: row.endAt.toISOString(),
       genres: row.genres,
-      isRecordable: row.startAt > new Date()
+      isRecordable: row.startAt > nowDate
     }))
 
     const body = ProgramListResponseSchema.parse({ programs }) satisfies typeof ProgramListResponseSchema._type
     return c.json(body)
   }
 
-  // Fallback: DB is empty for this range — check if data is stale before hitting Mirakc
   const newest = await prisma.program.findFirst({
     where: channelId !== undefined ? { channelId } : {},
     orderBy: { fetchedAt: 'desc' },
     select: { fetchedAt: true }
   })
 
-  const isStale = newest === null || Date.now() - newest.fetchedAt.getTime() > STALE_THRESHOLD_MS
+  const isStale = newest === null || now - newest.fetchedAt.getTime() > STALE_THRESHOLD_MS
 
   if (!isStale) {
-    // DB is fresh but genuinely has no programs in this window — return empty
     const body = ProgramListResponseSchema.parse({ programs: [] }) satisfies typeof ProgramListResponseSchema._type
     return c.json(body)
   }
