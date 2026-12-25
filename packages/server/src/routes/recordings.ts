@@ -309,13 +309,20 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
     return c.json(serializeSchedule(row), 201)
   })
   // DELETE /api/recordings/:scheduleId — cancels a schedule, or deletes a recording when the id is a
-  // Recording id. `?force=true` lets admins delete protected recordings. The param name and the
+  // Recording id. `?force=true` lets admins delete protected recordings. `?expectedStatus=pending|recording`
+  // makes a schedule DELETE fail with 409 instead of acting on a different status. The param name and the
   // absence of a query validator are part of the Hono RPC contract (packages/client use-recordings).
   .delete('/:scheduleId', zValidator('param', ScheduleParamSchema), async (c) => {
     const { scheduleId } = c.req.valid('param')
     const auth = c.get('auth')
     const force = c.req.query('force') === 'true'
+    const expectedStatus = c.req.query('expectedStatus')
+    if (expectedStatus !== undefined && expectedStatus !== 'pending' && expectedStatus !== 'recording') {
+      throw new HTTPException(400, { message: 'invalid expectedStatus query parameter' })
+    }
     await waitForRecordingRecovery()
+    const statusMismatch = (status: string | undefined) =>
+      new HTTPException(409, { message: `schedule status is '${status ?? 'unknown'}', expected '${expectedStatus}'` })
 
     const existing = await prisma.recordingSchedule.findUnique({
       where: { id: scheduleId },
@@ -323,6 +330,7 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
     })
     if (existing) {
       assertCanManage(auth, existing.createdByUserId, 'schedule')
+      if (expectedStatus && existing.status !== expectedStatus) throw statusMismatch(existing.status)
       if (existing.status === 'pending') {
         // Soft-cancel (never hard-delete): a deleted rule schedule would be re-created by the matcher.
         const updated = await prisma.recordingSchedule.updateMany({
@@ -340,13 +348,21 @@ const recordingsRoute = new Hono<{ Variables: AuthVariables }>()
         existing.status === 'pending'
           ? await prisma.recordingSchedule.findUnique({ where: { id: scheduleId }, select: { status: true } })
           : existing
+      // Lost the cancel race: a caller that asked to cancel a reservation must never stop a live recording.
+      if (expectedStatus === 'pending') throw statusMismatch(current?.status)
       if (current?.status === 'recording') {
-        await stopActiveRecording(scheduleId, 'user_stopped')
+        const stopped = await stopActiveRecording(scheduleId, 'user_stopped')
+        if (expectedStatus === 'recording' && !stopped) {
+          throw new HTTPException(409, { message: 'recording is no longer active' })
+        }
         freeTunerSlot(scheduleId)
         return c.body(null, 204)
       }
       throw new HTTPException(409, { message: `cannot delete schedule in status '${current?.status ?? 'unknown'}'` })
     }
+
+    // A conditional DELETE targets schedules only; never fall through to deleting a recording.
+    if (expectedStatus) throw new HTTPException(404, { message: 'schedule not found' })
 
     const rec = await prisma.recording.findUnique({
       where: { id: scheduleId },
